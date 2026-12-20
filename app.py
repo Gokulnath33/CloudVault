@@ -40,14 +40,17 @@ app.secret_key = os.environ.get('SECRET_KEY', 'files-access-secure-token-2026-su
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=24)
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
-# Configure file storage path and limits
+# Configure file storage path and limits (uploads are 100% GridFS; local dir only for legacy fallback)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_FOLDER = os.path.join(BASE_DIR, 'uploads')
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024  # 500 MB max per request
 
-# Ensure base uploads folder exists
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+# Create local uploads folder only when filesystem is writable (skip on read-only serverless hosts like /var/task)
+try:
+    os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+except OSError:
+    pass
 
 # Cache DB info at startup to avoid per-request DB calls
 _cached_db_info = None
@@ -440,9 +443,6 @@ def upload_file():
 
         uploaded_count = 0
         errors = []
-        user_dir = os.path.join(app.config['UPLOAD_FOLDER'], f"user_{user_id}")
-        os.makedirs(user_dir, exist_ok=True)
-
         folder_id = request.form.get('folder_id') or None
         is_common_disk = (request.form.get('is_common_disk') in ['1', 'true', 'True'])
         current_used = stats['used_bytes']
