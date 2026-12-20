@@ -1594,12 +1594,27 @@ def favicon():
 def error_500(e):
     return render_template('error.html', code=500, message="An internal server error occurred."), 500
 
-# ----------------- Application Entrypoint -----------------
+# ----------------- Production & Application Entrypoint -----------------
+
+# Initialize DB indexes & cache once when loaded by gunicorn on Render
+_db_initialized = False
+
+def _ensure_initialized():
+    global _db_initialized
+    if _db_initialized:
+        return
+    try:
+        database.init_db()
+        database.get_all_gateway_settings()
+        _db_initialized = True
+    except Exception as e:
+        print(f" [!] Startup DB init notice: {e}")
+
+if __name__ != '__main__':
+    _ensure_initialized()
 
 if __name__ == '__main__':
-    # Initialize DB, ensure indexes, and warm gateway settings cache once
-    database.init_db()
-    database.get_all_gateway_settings()
+    _ensure_initialized()
     print("=" * 60)
     print(" [*] FILE VAULT & STORAGE PORTAL INITIALIZED")
     print(" Running at: http://127.0.0.1:5000")
