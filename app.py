@@ -71,12 +71,18 @@ app.jinja_env.filters['format_bytes'] = format_bytes
 
 @app.context_processor
 def inject_db_info():
-    """Inject active MongoDB connection details into all templates (cached)."""
+    """Inject active MongoDB connection details and CSS cache-bust version into all templates."""
     global _cached_db_info
     if _cached_db_info is None:
         _cached_db_info = database.get_active_connection_info()
+    try:
+        css_path = os.path.join(BASE_DIR, 'static', 'css', 'custom.css')
+        css_version = int(os.path.getmtime(css_path))
+    except OSError:
+        css_version = 2
     return {
-        'db_info': _cached_db_info
+        'db_info': _cached_db_info,
+        'css_version': css_version,
     }
 
 @app.after_request
@@ -175,7 +181,7 @@ def index():
 
 @app.route('/register', methods=['GET', 'POST'])
 def register():
-    """User registration route with real-time OTP verification & admin alert flow."""
+    """User registration route requiring Administrator approval only (no OTP)."""
     if 'user_id' in session:
         return redirect(url_for('dashboard'))
 
@@ -184,7 +190,6 @@ def register():
         phone_number = request.form.get('phone_number', '').strip()
         password = request.form.get('password', '')
         confirm_password = request.form.get('confirm_password', '')
-        otp_channel = request.form.get('otp_channel', 'email')  # 'email' or 'sms'
 
         # Validations
         if not email or '@' not in email:
@@ -215,157 +220,64 @@ def register():
             flash("An account with this mobile phone number already exists.", "danger")
             return render_template('register.html', email=email, phone_number=phone_number)
 
-        # Generate Real-Time Cryptographic 6-digit OTP
-        otp_code = otp_service.generate_otp(6)
-        target = email if otp_channel == 'email' else phone_number
-
-        reg_data = {
-            'username': username,
-            'email': email,
-            'phone_number': phone_number,
-            'password': password
-        }
-
-        # Store pending OTP in MongoDB
-        database.save_otp_record(
-            target=target,
-            otp_code=otp_code,
-            channel=otp_channel,
-            reg_data=reg_data
-        )
-
-        # Dispatch real-time OTP via chosen channel
-        if otp_channel == 'email':
-            dispatch_res = otp_service.send_email_otp(email, otp_code, username)
-        else:
-            dispatch_res = otp_service.send_sms_otp(phone_number, otp_code)
-
-        session['pending_otp_target'] = target
-        session['pending_otp_channel'] = otp_channel
-
-        if dispatch_res.get('success'):
-            dest = "your Gmail / Email" if otp_channel == 'email' else f"your phone (+91 {phone_number[-10:]})"
-            flash(f"Real-time verification OTP successfully dispatched to {dest}! Please check your messages.", "success")
-        else:
-            err_msg = dispatch_res.get('error') or "Gateway could not deliver message."
-            channel_label = "Email Delivery" if otp_channel == 'email' else "SMS Gateway"
-            flash(f"{channel_label} Notice: {err_msg}", "warning")
-
-        return redirect(url_for('verify_otp', target=target, channel=otp_channel))
-
-    return render_template(
-        'register.html',
-        is_sms_configured=otp_service.is_sms_configured(),
-        is_smtp_configured=otp_service.is_smtp_configured()
-    )
-
-@app.route('/verify-otp', methods=['GET', 'POST'])
-def verify_otp():
-    """Verify submitted 6-digit OTP code before completing user registration."""
-    if 'user_id' in session:
-        return redirect(url_for('dashboard'))
-
-    target = request.args.get('target') or session.get('pending_otp_target')
-    channel = request.args.get('channel') or session.get('pending_otp_channel', 'email')
-
-    if not target:
-        flash("No active registration verification session found. Please register.", "warning")
-        return redirect(url_for('register'))
-
-    if request.method == 'POST':
-        submitted_target = request.form.get('target', '').strip()
-        otp_code = request.form.get('otp_code', '').strip()
-
-        if not otp_code or len(otp_code) != 6:
-            flash("Please enter the complete 6-digit verification code.", "danger")
-            return render_template('verify_otp.html', target=submitted_target, channel=channel)
-
-        is_valid, reg_data, err_msg = database.verify_otp_code(submitted_target, otp_code)
-
-        if not is_valid:
-            flash(err_msg or "Invalid verification code. Please check and re-enter.", "danger")
-            return render_template('verify_otp.html', target=submitted_target, channel=channel)
-
-        # OTP is VALID! Commit user to MongoDB in PENDING status
+        # Create user directly in PENDING status (Admin approval required, no OTP)
         try:
             user_id = database.create_user(
-                username=reg_data['username'],
-                email=reg_data['email'],
-                password=reg_data['password'],
-                phone_number=reg_data['phone_number'],
+                username=username,
+                email=email,
+                password=password,
+                phone_number=phone_number,
                 role='user',
                 status='pending',
-                email_verified=True,
-                phone_verified=True
+                email_verified=False,
+                phone_verified=False
             )
 
-            # Create personal upload directory
-            user_dir = os.path.join(app.config['UPLOAD_FOLDER'], f"user_{user_id}")
-            os.makedirs(user_dir, exist_ok=True)
-
             # Audit log
-            database.log_action(user_id, 'USER_REGISTER_VERIFIED', f"Verified OTP. Phone: {reg_data['phone_number']}, Email: {reg_data['email']}", request.remote_addr)
+            database.log_action(
+                user_id,
+                'USER_REGISTER_PENDING',
+                f"Registered (no OTP). Awaiting admin approval. Phone: {phone_number}, Email: {email}",
+                request.remote_addr,
+                username=username
+            )
 
-            # Trigger real-time notification to Administrator's Phone Number & Email!
-            otp_service.notify_admin_new_registration(reg_data)
+            # Best-effort alert to Administrator in background so signup stays instant
+            try:
+                import threading
+                reg_payload = {
+                    'username': username,
+                    'email': email,
+                    'phone_number': phone_number,
+                }
+                threading.Thread(
+                    target=otp_service.notify_admin_new_registration,
+                    args=(reg_payload,),
+                    daemon=True
+                ).start()
+            except Exception:
+                pass
 
-            # Clear session OTP tracking
-            session.pop('pending_otp_target', None)
-            session.pop('pending_otp_channel', None)
-
-            flash(f" Phone & Email verified successfully! Your account has been submitted to the Admin for approval. The Admin has been notified.", "success")
+            flash("Account created successfully! It is now pending Administrator approval. You can log in once the admin approves it.", "success")
             return redirect(url_for('login'))
 
         except Exception as e:
-            flash(f"Error finalizing account creation: {str(e)}", "danger")
-            return render_template('verify_otp.html', target=submitted_target, channel=channel)
+            flash(f"Error creating account: {str(e)}", "danger")
+            return render_template('register.html', email=email, phone_number=phone_number)
 
-    return render_template('verify_otp.html', target=target, channel=channel)
+    return render_template('register.html')
+
+@app.route('/verify-otp', methods=['GET', 'POST'])
+def verify_otp():
+    """OTP verification disabled — accounts only require Administrator approval."""
+    flash("OTP verification has been disabled. New accounts only require Administrator approval.", "info")
+    return redirect(url_for('register'))
 
 @app.route('/resend-otp', methods=['POST'])
 def resend_otp():
-    """Regenerate and resend real-time OTP code to email or phone."""
-    target = request.form.get('target', '').strip()
-    channel = request.form.get('channel', 'email')
-
-    record = database.get_otp_record(target)
-    if not record:
-        flash("Registration session expired. Please register again.", "warning")
-        return redirect(url_for('register'))
-
-    reg_data = record.get('reg_data', {})
-    new_otp = otp_service.generate_otp(6)
-
-    # Determine destination based on channel
-    new_target = reg_data.get('email') if channel == 'email' else reg_data.get('phone_number')
-    if not new_target:
-        new_target = target
-
-    # Update in MongoDB
-    database.save_otp_record(
-        target=new_target,
-        otp_code=new_otp,
-        channel=channel,
-        reg_data=reg_data
-    )
-
-    # Dispatch
-    if channel == 'email':
-        dispatch_res = otp_service.send_email_otp(new_target, new_otp, reg_data.get('username', 'User'))
-    else:
-        dispatch_res = otp_service.send_sms_otp(new_target, new_otp)
-
-    session['pending_otp_target'] = new_target
-    session['pending_otp_channel'] = channel
-
-    if dispatch_res.get('success'):
-        dest_name = "Gmail / Email" if channel == 'email' else "Mobile SMS"
-        flash(f"A fresh real-time verification code has been dispatched via {dest_name} to {new_target}!", "success")
-    else:
-        err_msg = dispatch_res.get('error') or "Could not dispatch code."
-        flash(f"Gateway Notice: {err_msg}", "warning")
-
-    return redirect(url_for('verify_otp', target=new_target, channel=channel))
+    """OTP verification disabled — accounts only require Administrator approval."""
+    flash("OTP verification has been disabled. New accounts only require Administrator approval.", "info")
+    return redirect(url_for('register'))
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
@@ -437,34 +349,37 @@ def logout():
 def dashboard():
     """Main user portal displaying personal files, folders, Common Disk, shared files, and storage metrics."""
     user = database.get_user_by_id(session['user_id'])
-    stats = database.get_user_storage_stats(user['id'])
+    if not user:
+        session.clear()
+        return redirect(url_for('login'))
 
     # Category, search, and folder filter parameters
     category = request.args.get('category', 'all')
     search = request.args.get('q', '')
     sort_by = request.args.get('sort', 'newest')
     folder_id = request.args.get('folder_id')
-    current_view = request.args.get('view', 'personal')  # 'personal', 'common', 'shared'
-
-    folders = database.get_user_folders(user['id'])
-    current_folder = database.get_folder_by_id(folder_id) if (folder_id and current_view == 'personal') else None
-
-    # Fetch files depending on the active view
-    if current_view == 'common':
-        files = database.get_common_disk_files(category=category, search=search, sort_by=sort_by)
-    elif current_view == 'shared':
-        files = database.get_shared_with_me_files(user['id'], category=category, search=search, sort_by=sort_by)
+    raw_view = request.args.get('view', '')
+    if raw_view in ('common', 'shared', 'vault', 'home', 'thispc'):
+        current_view = raw_view
+    elif raw_view == 'personal':
+        current_view = 'vault'
+    elif folder_id or search or (category and category != 'all'):
+        current_view = 'vault'
     else:
-        current_view = 'personal'
-        files = database.get_user_files(user['id'], category=category, search=search, sort_by=sort_by, folder_id=folder_id)
+        current_view = 'home'
 
-    # Common Disk metrics and counts
-    common_stats = database.get_common_disk_stats()
-    shared_files = database.get_shared_with_me_files(user['id'])
-    shared_count = len(shared_files)
-    shareable_users = database.get_shareable_users(exclude_user_id=user['id'])
+    # Fetch all dashboard data in parallel over the Atlas connection pool
+    bundle = database.get_dashboard_bundle(
+        user_id=user['id'],
+        user_doc=user,
+        current_view=('personal' if current_view in ('home', 'vault', 'thispc') else current_view),
+        category=category,
+        search=search,
+        sort_by=sort_by,
+        folder_id=folder_id,
+    )
 
-    # Calculate quota percentage
+    stats = bundle['stats']
     quota_bytes = stats['storage_quota'] or 1073741824
     used_bytes = stats['used_bytes'] or 0
     quota_percent = min(100, round((used_bytes / quota_bytes) * 100, 1)) if quota_bytes > 0 else 0
@@ -472,14 +387,15 @@ def dashboard():
     return render_template(
         'dashboard.html',
         user=user,
-        files=files,
-        folders=folders,
-        current_folder=current_folder,
+        files=bundle['files'],
+        folders=bundle['folders'],
+        subfolders=bundle['subfolders'],
+        current_folder=bundle['current_folder'],
         current_folder_id=folder_id,
         current_view=current_view,
-        common_stats=common_stats,
-        shared_count=shared_count,
-        shareable_users=shareable_users,
+        common_stats=bundle['common_stats'],
+        shared_count=bundle['shared_count'],
+        shareable_users=bundle['shareable_users'],
         stats=stats,
         quota_percent=quota_percent,
         active_category=category,
@@ -493,7 +409,7 @@ def upload_file():
     """Handle multi-file or single-file uploads for the authenticated user."""
     user_id = session['user_id']
     user = database.get_user_by_id(user_id)
-    stats = database.get_user_storage_stats(user_id)
+    stats = database.get_user_storage_stats(user_id, user_quota=user.get('storage_quota') if user else None)
 
     if 'files' not in request.files and 'file' not in request.files:
         if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
@@ -1170,19 +1086,16 @@ def update_preferences():
 @admin_required
 def admin_dashboard():
     """Administrative central control room: approvals, user management, and system telemetry."""
-    stats = database.get_system_stats()
-    pending_users = database.get_pending_users()
-    all_users = database.get_all_users()
-    recent_logs = database.get_recent_audit_logs(limit=15)
-    gateway_settings = database.get_all_gateway_settings()
+    bundle = database.get_admin_dashboard_bundle(log_limit=15)
 
     return render_template(
         'admin.html',
-        stats=stats,
-        pending_users=pending_users,
-        users=all_users,
-        logs=recent_logs,
-        gateway_settings=gateway_settings,
+        stats=bundle['stats'],
+        common_stats=bundle['common_stats'],
+        pending_users=bundle['pending_users'],
+        users=bundle['all_users'],
+        logs=bundle['recent_logs'],
+        gateway_settings=bundle['gateway_settings'],
         active_tab=request.args.get('tab', 'approvals')
     )
 
@@ -1347,6 +1260,140 @@ def admin_delete_user(user_id):
 
 # ----------------- Error Handlers -----------------
 
+# ----------------- File Explorer Clipboard & Bulk Action APIs -----------------
+
+@app.route('/api/files/clipboard-paste', methods=['POST'])
+@login_required
+def api_clipboard_paste():
+    """Paste cut/copied files into the current folder or drive (100% MongoDB GridFS)."""
+    data = request.get_json(silent=True) or {}
+    mode = (data.get('mode') or '').lower()
+    file_ids = data.get('file_ids') or []
+    dest_folder_id = data.get('dest_folder_id') or None
+    dest_is_common = bool(data.get('dest_is_common'))
+
+    if mode not in ('copy', 'cut') or not file_ids:
+        return jsonify({'success': False, 'message': 'Nothing to paste.'}), 400
+
+    user_id = session['user_id']
+    role = session.get('role', 'user')
+    user = database.get_user_by_id(user_id)
+    stats = database.get_user_storage_stats(user_id, user_quota=user.get('storage_quota') if user else None)
+    used_bytes = stats['used_bytes']
+    quota_bytes = stats['storage_quota']
+
+    processed = 0
+    errors = []
+
+    for fid in file_ids:
+        fdoc = database.get_file_by_id(fid)
+        if not fdoc:
+            errors.append('File not found.')
+            continue
+        is_owner = (str(fdoc.get('user_id')) == str(user_id))
+        is_admin = (role == 'admin')
+
+        if mode == 'cut':
+            if not (is_owner or is_admin):
+                errors.append(f"No permission to move '{fdoc['filename']}'.")
+                continue
+            ok, msg = database.move_file_record(fid, user_id, dest_folder_id=dest_folder_id, dest_is_common=dest_is_common)
+            if ok:
+                processed += 1
+                database.log_action(user_id, 'FILE_MOVE', f"Moved '{fdoc['filename']}'", request.remote_addr)
+            else:
+                errors.append(msg)
+        else:
+            if not database.can_user_access_file(fdoc, user_id, role):
+                errors.append(f"No permission to copy '{fdoc['filename']}'.")
+                continue
+            fsize = int(fdoc.get('file_size') or 0)
+            if not dest_is_common and used_bytes + fsize > quota_bytes:
+                errors.append(f"Quota exceeded for '{fdoc['filename']}'.")
+                continue
+            new_id, new_name = database.copy_file_record(fid, user_id, dest_folder_id=dest_folder_id, dest_is_common=dest_is_common)
+            if new_id:
+                processed += 1
+                used_bytes += fsize
+                database.log_action(user_id, 'FILE_COPY', f"Copied '{fdoc['filename']}' -> '{new_name}'", request.remote_addr)
+            else:
+                errors.append(new_name)
+
+    verb = 'Moved' if mode == 'cut' else 'Copied'
+    if processed == 0:
+        return jsonify({'success': False, 'message': '; '.join(errors) or 'Operation failed.'}), 400
+    msg = f"{verb} {processed} item(s)." + (f" ({len(errors)} skipped)" if errors else '')
+    return jsonify({'success': True, 'count': processed, 'message': msg})
+
+
+@app.route('/api/files/bulk-delete', methods=['POST'])
+@login_required
+def api_bulk_delete():
+    """Delete one or more selected files (checks ownership/admin permission)."""
+    data = request.get_json(silent=True) or {}
+    file_ids = data.get('file_ids') or []
+    if not file_ids:
+        return jsonify({'success': False, 'message': 'No files selected.'}), 400
+
+    user_id = session['user_id']
+    role = session.get('role', 'user')
+    deleted = 0
+    errors = []
+
+    for fid in file_ids:
+        fdoc = database.get_file_by_id(fid)
+        if not fdoc:
+            continue
+        if str(fdoc.get('user_id')) != str(user_id) and role != 'admin':
+            errors.append(f"No permission to delete '{fdoc['filename']}'.")
+            continue
+        if database.delete_file_record(fid):
+            deleted += 1
+            database.log_action(user_id, 'FILE_DELETE', f"Deleted '{fdoc['filename']}' via Explorer", request.remote_addr)
+
+    if deleted == 0:
+        return jsonify({'success': False, 'message': '; '.join(errors) or 'Could not delete selected files.'}), 403
+    return jsonify({'success': True, 'count': deleted, 'message': f"Deleted {deleted} item(s)."})
+
+
+@app.route('/api/files/<file_id>/properties', methods=['GET'])
+@login_required
+def api_file_properties(file_id):
+    """Return detailed Windows-style properties for a file."""
+    fdoc = database.get_file_by_id(file_id)
+    if not fdoc:
+        return jsonify({'success': False, 'message': 'File not found.'}), 404
+    user_id = session['user_id']
+    role = session.get('role', 'user')
+    if not database.can_user_access_file(fdoc, user_id, role):
+        return jsonify({'success': False, 'message': 'Access denied.'}), 403
+
+    location = 'Common Disk (S:)' if fdoc.get('is_common_disk') else 'My Vault (P:)'
+    if fdoc.get('folder_id'):
+        fld = database.get_folder_by_id(fdoc['folder_id'])
+        if fld:
+            location = f"My Vault (P:) › {fld['name']}"
+
+    return jsonify({
+        'success': True,
+        'properties': {
+            'id': fdoc['id'],
+            'filename': fdoc['filename'],
+            'file_ext': (fdoc.get('file_ext') or '').upper() or 'FILE',
+            'category': (fdoc.get('category') or 'other').capitalize(),
+            'mime_type': fdoc.get('mime_type') or 'application/octet-stream',
+            'file_size': int(fdoc.get('file_size') or 0),
+            'size_formatted': format_bytes(fdoc.get('file_size') or 0),
+            'location': location,
+            'owner': fdoc.get('email') or fdoc.get('username') or 'Unknown',
+            'created_at': fdoc.get('created_at') or '—',
+            'shared_count': len(fdoc.get('shared_with') or []),
+            'is_common_disk': bool(fdoc.get('is_common_disk')),
+            'storage_engine': 'MongoDB Atlas GridFS' if fdoc.get('gridfs_id') else 'Local Storage',
+        }
+    })
+
+
 @app.errorhandler(404)
 def error_404(e):
     return render_template('error.html', code=404, message="The requested file or page was not found."), 404
@@ -1359,6 +1406,10 @@ def error_403(e):
 def error_413(e):
     return render_template('error.html', code=413, message="Uploaded file exceeds the maximum permissible limit (500 MB)."), 413
 
+@app.route('/favicon.ico')
+def favicon():
+    return '', 204
+
 @app.errorhandler(500)
 def error_500(e):
     return render_template('error.html', code=500, message="An internal server error occurred."), 500
@@ -1366,11 +1417,13 @@ def error_500(e):
 # ----------------- Application Entrypoint -----------------
 
 if __name__ == '__main__':
-    # Initialize DB and ensure collections are present
+    # Initialize DB, ensure indexes, and warm gateway settings cache once
     database.init_db()
+    database.get_all_gateway_settings()
     print("=" * 60)
     print(" [*] FILE VAULT & STORAGE PORTAL INITIALIZED")
     print(" Running at: http://127.0.0.1:5000")
     print(" Default Administrator: admin | Password: Admin@123")
     print("=" * 60)
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    # Disable Flask watchdog reloader on Windows to prevent mid-request restarts & double Atlas connects
+    app.run(host='0.0.0.0', port=5000, debug=False, threaded=True, use_reloader=False)

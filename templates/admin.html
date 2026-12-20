@@ -88,6 +88,72 @@
 
     </div>
 
+    <!-- Windows 11 Style "Devices and drives" — All Users + Common Disk -->
+    {% set cm_quota = common_stats['storage_quota'] or 107374182400 %}
+    {% set cm_used = common_stats['used_bytes'] or 0 %}
+    {% set cm_free = (cm_quota - cm_used) if cm_quota > cm_used else 0 %}
+    <div class="cv-drives-section">
+        <div class="cv-drives-header">
+            <div class="cv-drives-title">
+                <i data-lucide="chevron-down" class="w-4 h-4 text-slate-400"></i>
+                <span>Devices and drives (All User Vaults &amp; Common Disk)</span>
+            </div>
+            <span class="text-[11px] text-slate-400">{{ users|length + 1 }} drives</span>
+        </div>
+
+        <div class="cv-drives-grid">
+            <!-- Common Disk (Shared Drive) -->
+            <a href="{{ url_for('dashboard', view='common') }}" class="cv-drive-tile" title="Open Common Disk">
+                <div class="cv-hdd-icon">
+                    <div class="cv-hdd-body">
+                        <span class="cv-hdd-led cyan"></span>
+                    </div>
+                    <div class="cv-hdd-badge common">
+                        <i data-lucide="globe" class="w-2.5 h-2.5"></i>
+                    </div>
+                </div>
+                <div class="cv-drive-info">
+                    <div class="cv-drive-name">
+                        <span class="truncate">Common Disk (S:)</span>
+                        <span class="cv-drive-tag">Shared</span>
+                    </div>
+                    <div class="cv-drive-bar-track">
+                        <div class="cv-drive-bar-fill common" style="width: {{ common_stats['quota_percent'] if cm_used == 0 else (common_stats['quota_percent'] if common_stats['quota_percent'] >= 2 else 2) }}%"></div>
+                    </div>
+                    <div class="cv-drive-sub">{{ cm_free|format_bytes }} free of {{ cm_quota|format_bytes }}</div>
+                </div>
+            </a>
+
+            <!-- Individual User Vault Drives -->
+            {% for u in users %}
+                {% set u_quota = u.get('storage_quota') or (10737418240 if u.get('role') == 'admin' else 1073741824) %}
+                {% set u_used = u.get('used_storage') or 0 %}
+                {% set u_free = (u_quota - u_used) if u_quota > u_used else 0 %}
+                {% set u_pct = [100, ((u_used / u_quota) * 100)|round(1)]|min if u_quota > 0 else 0 %}
+                <a href="{{ url_for('admin_files', q=u['username']) }}" class="cv-drive-tile" title="{{ u['username'] }} — {{ u.get('total_files', 0) }} file(s)">
+                    <div class="cv-hdd-icon">
+                        <div class="cv-hdd-body">
+                            <span class="cv-hdd-led {{ 'amber' if u.get('status') == 'pending' else ('red' if u.get('status') in ['suspended', 'rejected'] or u_pct > 90 else ('amber' if u_pct > 75 else '')) }}"></span>
+                        </div>
+                        <div class="cv-hdd-badge">
+                            <i data-lucide="user" class="w-2.5 h-2.5"></i>
+                        </div>
+                    </div>
+                    <div class="cv-drive-info">
+                        <div class="cv-drive-name">
+                            <span class="truncate">{{ u['username'] }}</span>
+                            <span class="cv-drive-tag">{{ 'Admin' if u.get('role') == 'admin' else u.get('status', 'user')|capitalize }}</span>
+                        </div>
+                        <div class="cv-drive-bar-track">
+                            <div class="cv-drive-bar-fill {{ 'danger' if u_pct > 90 else ('warn' if u_pct > 75 else '') }}" style="width: {{ u_pct if u_used == 0 else (u_pct if u_pct >= 2 else 2) }}%"></div>
+                        </div>
+                        <div class="cv-drive-sub">{{ u_free|format_bytes }} free of {{ u_quota|format_bytes }}</div>
+                    </div>
+                </a>
+            {% endfor %}
+        </div>
+    </div>
+
     <!-- Admin Tabs Navigation -->
     <div class="flex items-center gap-2 border-b border-slate-800 pb-3">
         <a href="{{ url_for('admin_dashboard', tab='approvals') }}"
@@ -163,8 +229,8 @@
                                         </div>
                                     </td>
                                     <td class="px-5 py-4">
-                                        <span class="inline-flex items-center gap-1 text-[10px] text-emerald-400 font-medium">
-                                            <i data-lucide="shield-check" class="w-3 h-3"></i> OTP Verified
+                                        <span class="inline-flex items-center gap-1 text-[10px] text-amber-400 font-medium">
+                                            <i data-lucide="clock" class="w-3 h-3"></i> Pending Approval
                                         </span>
                                     </td>
                                     <td class="px-5 py-4">

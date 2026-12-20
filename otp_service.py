@@ -417,7 +417,7 @@ def notify_admin_new_registration(user_data):
     phone = user_data.get('phone_number')
 
     alert_message = (
-        f"[CloudVault Alert] New user verified OTP:\n"
+        f"[CloudVault Alert] New user registered (pending approval):\n"
         f"User: {username}\n"
         f"Phone: {phone}\n"
         f"Email: {email}\n"

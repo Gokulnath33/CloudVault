@@ -3,278 +3,487 @@
 {% block title %}My Vault - CloudVault{% endblock %}
 
 {% block content %}
-<div class="space-y-6">
+{% set my_quota = stats['storage_quota'] or 1073741824 %}
+{% set my_used = stats['used_bytes'] or 0 %}
+{% set my_free = (my_quota - my_used) if my_quota > my_used else 0 %}
+{% set cm_quota = common_stats['storage_quota'] or 107374182400 %}
+{% set cm_used = common_stats['used_bytes'] or 0 %}
+{% set cm_free = (cm_quota - cm_used) if cm_quota > cm_used else 0 %}
+{% set is_root_home = (current_view == 'home' and not current_folder and active_category == 'all' and not search_query) %}
+{% set is_thispc = (current_view == 'thispc' and not current_folder) %}
+{% set is_vault_root = (current_view == 'vault' and not current_folder) %}
 
-    <!-- Top User Welcome & Storage Stats Bar -->
-    <div class="glass-panel p-6 rounded-3xl border border-slate-800 shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
-        <div>
-            <div class="flex items-center gap-3">
-                <div class="w-12 h-12 rounded-2xl bg-gradient-to-tr from-brand-600 to-indigo-600 flex items-center justify-center text-white font-bold text-xl shadow-lg shadow-brand-500/20">
-                    {{ user['username'][0]|upper }}
+<!-- ==================== WINDOWS 11 FILE EXPLORER SHELL ==================== -->
+<div class="cv-win-shell">
+
+    <!-- 1. TAB STRIP -->
+    <div class="cv-win-tabbar">
+        <div id="explorerTabStrip" class="cv-tabs-scroll">
+            <a href="{{ url_for('dashboard') }}"
+               class="explorer-tab {{ 'active' if is_root_home else '' }}">
+                <i data-lucide="home" class="w-3.5 h-3.5 text-sky-400"></i>
+                <span>Home</span>
+            </a>
+
+            {% if current_view == 'vault' and not current_folder %}
+                <span class="cv-tab-divider"></span>
+                <div class="explorer-tab active">
+                    <a href="{{ url_for('dashboard', view='vault') }}"
+                       class="flex items-center gap-1.5 text-inherit no-underline"
+                       title="My Vault (P:)">
+                        <i data-lucide="hard-drive" class="w-3.5 h-3.5 text-sky-400"></i>
+                        <span>My Vault (P:)</span>
+                    </a>
+                    <a href="{{ url_for('dashboard') }}" class="cv-tab-close" title="Close My Vault (P:)" aria-label="Close My Vault (P:)">
+                        <i data-lucide="x" class="w-3 h-3"></i>
+                    </a>
                 </div>
-                <div>
-                    <h1 class="text-2xl font-bold text-white flex items-center gap-2">
-                        Welcome, {{ user['username'] }}!
-                        <span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/25">
-                            Approved
-                        </span>
-                    </h1>
-                    <p class="text-xs text-slate-400 mt-0.5">Your private vault is isolated and accessible only by you.</p>
+            {% endif %}
+
+            {% if current_view == 'common' %}
+                <span class="cv-tab-divider"></span>
+                <div class="explorer-tab active">
+                    <a href="{{ url_for('dashboard', view='common') }}"
+                       class="flex items-center gap-1.5 text-inherit no-underline"
+                       title="Common Disk: Shared storage for all users">
+                        <i data-lucide="globe" class="w-3.5 h-3.5 text-cyan-400"></i>
+                        <span>Common Disk</span>
+                        <span class="cv-tab-badge">{{ common_stats['file_count'] }}</span>
+                    </a>
+                    <a href="{{ url_for('dashboard') }}" class="cv-tab-close" title="Close Common Disk" aria-label="Close Common Disk">
+                        <i data-lucide="x" class="w-3 h-3"></i>
+                    </a>
                 </div>
-            </div>
+            {% endif %}
+
+            {% if current_view == 'shared' %}
+                <span class="cv-tab-divider"></span>
+                <div class="explorer-tab active">
+                    <a href="{{ url_for('dashboard', view='shared') }}"
+                       class="flex items-center gap-1.5 text-inherit no-underline"
+                       title="Files shared directly with you">
+                        <i data-lucide="users" class="w-3.5 h-3.5 text-purple-400"></i>
+                        <span>Shared with Me</span>
+                        <span class="cv-tab-badge">{{ shared_count }}</span>
+                    </a>
+                    <a href="{{ url_for('dashboard') }}" class="cv-tab-close" title="Close Shared with Me" aria-label="Close Shared with Me">
+                        <i data-lucide="x" class="w-3 h-3"></i>
+                    </a>
+                </div>
+            {% endif %}
+
+            {% if current_folder %}
+                <span class="cv-tab-divider"></span>
+                <div class="explorer-tab active">
+                    <a href="{{ url_for('dashboard', folder_id=current_folder['id']) }}" class="flex items-center gap-1.5 text-inherit no-underline">
+                        <i data-lucide="folder-open" class="w-3.5 h-3.5 text-amber-400"></i>
+                        <span class="truncate max-w-[160px]">{{ current_folder['name'] }}</span>
+                    </a>
+                    <a href="{{ url_for('dashboard', view='vault') }}" class="cv-tab-close" title="Close {{ current_folder['name'] }}" aria-label="Close {{ current_folder['name'] }}">
+                        <i data-lucide="x" class="w-3 h-3"></i>
+                    </a>
+                </div>
+            {% endif %}
+
+            {% if is_thispc %}
+                <span class="cv-tab-divider"></span>
+                <div class="explorer-tab active">
+                    <a href="{{ url_for('dashboard', view='thispc') }}"
+                       class="flex items-center gap-1.5 text-inherit no-underline"
+                       title="This PC">
+                        <i data-lucide="monitor" class="w-3.5 h-3.5 text-sky-400"></i>
+                        <span>This PC</span>
+                    </a>
+                    <a href="{{ url_for('dashboard') }}" class="cv-tab-close" title="Close This PC" aria-label="Close This PC">
+                        <i data-lucide="x" class="w-3 h-3"></i>
+                    </a>
+                </div>
+            {% endif %}
+
+            <a href="{{ url_for('dashboard', view='thispc') }}" class="cv-tab-add" title="New Tab (Open This PC)" aria-label="New Tab (Open This PC)">
+                <i data-lucide="plus" class="w-3.5 h-3.5"></i>
+            </a>
         </div>
 
-        <!-- Storage Quota Gauge -->
-        <div class="w-full md:w-80 bg-slate-900/90 p-4 rounded-2xl border border-slate-800">
-            <div class="flex items-center justify-between text-xs mb-1.5">
-                <span class="text-slate-400 flex items-center gap-1.5 font-medium">
-                    <i data-lucide="hard-drive" class="w-3.5 h-3.5 text-brand-400"></i> Storage Used
-                </span>
-                <span class="font-semibold text-white">
-                    {{ stats['used_bytes']|format_bytes }} / {{ stats['storage_quota']|format_bytes }}
-                </span>
-            </div>
-            
-            <!-- Progress Bar -->
-            <div class="w-full h-2.5 rounded-full bg-slate-800 overflow-hidden">
-                {% set bar_color = 'bg-brand-500' %}
-                {% if quota_percent > 90 %}
-                    {% set bar_color = 'bg-rose-500' %}
-                {% elif quota_percent > 75 %}
-                    {% set bar_color = 'bg-amber-500' %}
-                {% endif %}
-                <div class="h-full rounded-full {{ bar_color }} transition-all duration-500" style="width: {{ quota_percent }}%"></div>
-            </div>
-
-            <div class="flex justify-between items-center text-[11px] text-slate-500 mt-1.5">
-                <span>{{ stats['file_count'] }} total files stored</span>
-                <span>{{ quota_percent }}% capacity</span>
-            </div>
+        <div class="cv-mode-pill hidden md:flex">
+            <span class="w-2 h-2 rounded-full {{ 'bg-cyan-400' if current_view == 'common' else ('bg-purple-400' if current_view == 'shared' else 'bg-emerald-400') }}"></span>
+            <span>{{ user['username'] }}</span>
         </div>
     </div>
 
-    <!-- ==================== WINDOWS FILE EXPLORER WORKSPACE ==================== -->
-    <div class="rounded-3xl border border-slate-800 bg-slate-900/95 shadow-2xl overflow-hidden glass-panel">
+    <!-- 2. ADDRESS & SEARCH BAR (Matches Windows 11 Top Row) -->
+    <div class="cv-win-addrbar">
+        <div class="cv-nav-arrows">
+            <button type="button" onclick="window.history.back()" class="cv-icon-btn" title="Back">
+                <i data-lucide="arrow-left" class="w-4 h-4"></i>
+            </button>
+            <button type="button" onclick="window.history.forward()" class="cv-icon-btn" title="Forward">
+                <i data-lucide="arrow-right" class="w-4 h-4"></i>
+            </button>
+            <a href="{{ url_for('dashboard') }}" class="cv-icon-btn" title="Up to Home">
+                <i data-lucide="arrow-up" class="w-4 h-4"></i>
+            </a>
+            <button type="button" onclick="window.location.reload()" class="cv-icon-btn" title="Refresh">
+                <i data-lucide="rotate-cw" class="w-4 h-4"></i>
+            </button>
+        </div>
 
-        <!-- 1. WINDOWS 11 EXPLORER TAB STRIP -->
-        <div class="flex items-center justify-between px-3 pt-2.5 bg-slate-950/80 border-b border-slate-800 overflow-x-auto scrollbar-none select-none">
-            <div id="explorerTabStrip" class="flex items-center gap-1.5 min-w-0">
-                <!-- Tab: My Vault (Root) -->
-                <a href="{{ url_for('dashboard') }}" 
-                   class="explorer-tab flex items-center gap-2 px-4 py-2 text-xs font-semibold {{ 'active shadow-sm' if (current_view == 'personal' and not current_folder) else '' }}">
-                    <i data-lucide="hard-drive" class="w-3.5 h-3.5 text-brand-400"></i>
-                    <span class="truncate max-w-[130px]">My Vault (Root)</span>
+        <div class="explorer-address-bar">
+            <i data-lucide="monitor" class="w-3.5 h-3.5 text-slate-400 flex-shrink-0"></i>
+            <span class="text-slate-600">›</span>
+            <a href="{{ url_for('dashboard') }}" class="hover:text-white transition">This PC</a>
+            {% if current_view == 'common' %}
+                <span class="text-slate-600">›</span>
+                <span class="text-cyan-300 font-semibold truncate">Common Disk (S:)</span>
+            {% elif current_view == 'shared' %}
+                <span class="text-slate-600">›</span>
+                <span class="text-purple-300 font-semibold truncate">Shared with Me</span>
+            {% elif current_folder %}
+                <span class="text-slate-600">›</span>
+                <a href="{{ url_for('dashboard', view='vault') }}" class="hover:text-white transition">My Vault (P:)</a>
+                <span class="text-slate-600">›</span>
+                <span class="text-white font-semibold truncate">{{ current_folder['name'] }}</span>
+            {% elif current_view == 'vault' %}
+                <span class="text-slate-600">›</span>
+                <span class="text-sky-300 font-semibold truncate">My Vault (P:)</span>
+            {% elif is_thispc %}
+                <span class="text-slate-600">›</span>
+                <span class="text-white font-semibold truncate">This PC</span>
+            {% else %}
+                <span class="text-slate-600">›</span>
+                <span class="text-white font-semibold truncate">Home</span>
+            {% endif %}
+            {% if active_category != 'all' %}
+                <span class="text-slate-600">›</span>
+                <span class="text-sky-300 font-medium capitalize">{{ active_category }}</span>
+            {% endif %}
+        </div>
+
+        <form method="GET" action="{{ url_for('dashboard') }}" class="cv-search-wrap">
+            {% if current_view != 'personal' %}
+                <input type="hidden" name="view" value="{{ current_view }}">
+            {% endif %}
+            {% if current_folder_id %}
+                <input type="hidden" name="folder_id" value="{{ current_folder_id }}">
+            {% endif %}
+            <input type="hidden" name="category" value="{{ active_category }}">
+            <input type="hidden" name="sort" value="{{ current_sort }}">
+            <span class="absolute inset-y-0 left-0 flex items-center pl-3 pointer-events-none text-slate-500">
+                <i data-lucide="search" class="w-3.5 h-3.5"></i>
+            </span>
+            <input type="text" name="q" value="{{ search_query }}"
+                   placeholder="Search {{ current_folder['name'] if current_folder else ('Common Disk' if current_view == 'common' else ('Shared with Me' if current_view == 'shared' else 'My Vault')) }}"
+                   class="cv-search-input">
+            {% if search_query %}
+                <a href="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, sort=current_sort) }}"
+                   class="absolute inset-y-0 right-0 flex items-center pr-2.5 text-slate-400 hover:text-white" title="Clear search">
+                    <i data-lucide="x" class="w-3.5 h-3.5"></i>
                 </a>
+            {% endif %}
+        </form>
+    </div>
 
-                <!-- Open Folder Tabs -->
+    <!-- 3. WINDOWS 11 COMMAND BAR: New | Upload | Cut Copy Paste Rename Share Delete | Sort | View | ••• -->
+    <div class="cv-win-cmdbar">
+        <div class="cv-win-cmd-left">
+            <!-- + New Dropdown -->
+            <div class="cv-new-menu-wrap">
+                <button type="button" id="newMenuBtn" onclick="toggleExplorerMenu('newMenuDropdown', event)" class="cv-cmd-btn">
+                    <i data-lucide="plus-circle" class="w-4 h-4 text-sky-400"></i>
+                    <span>New</span>
+                    <i data-lucide="chevron-down" class="w-3.5 h-3.5 text-slate-400"></i>
+                </button>
+                <div id="newMenuDropdown" class="cv-new-dropdown hidden" style="left: 0; right: auto;">
+                    <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); openModal('newFolderModal')">
+                        <i data-lucide="folder-plus" class="w-4 h-4 text-amber-400"></i>
+                        <span>Folder</span>
+                    </button>
+                    <div class="cv-dropdown-sep"></div>
+                    <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); openModal('newWordModal')">
+                        <i data-lucide="file-text" class="w-4 h-4 text-blue-400"></i>
+                        <span>Word Document (.docx)</span>
+                    </button>
+                    <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); openModal('newExcelModal')">
+                        <i data-lucide="sheet" class="w-4 h-4 text-emerald-400"></i>
+                        <span>Excel Sheet (.xlsx)</span>
+                    </button>
+                    <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); openModal('newPptModal')">
+                        <i data-lucide="presentation" class="w-4 h-4 text-orange-400"></i>
+                        <span>PowerPoint (.pptx)</span>
+                    </button>
+                    <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); openModal('newTextModal')">
+                        <i data-lucide="code" class="w-4 h-4 text-amber-400"></i>
+                        <span>Text / Code Note</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Upload -->
+            <button type="button" onclick="document.getElementById('fileInput').click()" class="cv-cmd-btn primary" title="Upload Files">
+                <i data-lucide="upload" class="w-3.5 h-3.5"></i>
+                <span>Upload</span>
+            </button>
+
+            <span class="cv-cmd-sep"></span>
+
+            <!-- Clipboard & Item Action Icons (Cut, Copy, Paste, Rename, Share, Delete) -->
+            <button type="button" id="tbCutBtn" class="cv-tool-btn" onclick="clipboardAction('cut')" title="Cut (Ctrl+X)" disabled>
+                <i data-lucide="scissors" class="w-4 h-4"></i>
+            </button>
+            <button type="button" id="tbCopyBtn" class="cv-tool-btn" onclick="clipboardAction('copy')" title="Copy (Ctrl+C)" disabled>
+                <i data-lucide="copy" class="w-4 h-4"></i>
+            </button>
+            <button type="button" id="tbPasteBtn" class="cv-tool-btn" onclick="pasteClipboard()" title="Paste (Ctrl+V)" disabled>
+                <i data-lucide="clipboard-paste" class="w-4 h-4"></i>
+                <span id="tbPasteBadge" class="cv-clip-badge hidden">0</span>
+            </button>
+            <button type="button" id="tbRenameBtn" class="cv-tool-btn" onclick="renameSelected()" title="Rename (F2)" disabled>
+                <i data-lucide="type" class="w-4 h-4"></i>
+            </button>
+            <button type="button" id="tbShareBtn" class="cv-tool-btn" onclick="shareSelected()" title="Share" disabled>
+                <i data-lucide="share-2" class="w-4 h-4"></i>
+            </button>
+            <button type="button" id="tbDeleteBtn" class="cv-tool-btn danger" onclick="deleteSelected()" title="Delete (Del)" disabled>
+                <i data-lucide="trash-2" class="w-4 h-4"></i>
+            </button>
+
+            <span class="cv-cmd-sep"></span>
+
+            <!-- Sort -->
+            <div class="flex items-center gap-1">
+                <i data-lucide="arrow-up-down" class="w-3.5 h-3.5 text-slate-400 ml-1"></i>
+                <select onchange="window.location.href=this.value" class="cv-sort-select" aria-label="Sort files" style="background: transparent; border-color: transparent;">
+                    <option style="background:#17191f" value="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, q=search_query, sort='newest') }}" {{ 'selected' if current_sort == 'newest' }}>Newest</option>
+                    <option style="background:#17191f" value="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, q=search_query, sort='oldest') }}" {{ 'selected' if current_sort == 'oldest' }}>Oldest</option>
+                    <option style="background:#17191f" value="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, q=search_query, sort='name_asc') }}" {{ 'selected' if current_sort == 'name_asc' }}>Name (A–Z)</option>
+                    <option style="background:#17191f" value="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, q=search_query, sort='name_desc') }}" {{ 'selected' if current_sort == 'name_desc' }}>Name (Z–A)</option>
+                    <option style="background:#17191f" value="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, q=search_query, sort='size_desc') }}" {{ 'selected' if current_sort == 'size_desc' }}>Size</option>
+                </select>
+            </div>
+
+            <!-- View ▾ Dropdown (All 6 Windows 11 Modes) -->
+            <div class="cv-new-menu-wrap">
+                <button type="button" id="viewMenuBtn" onclick="toggleExplorerMenu('viewMenuDropdown', event)" class="cv-cmd-btn">
+                    <i data-lucide="layout-grid" class="w-3.5 h-3.5 text-slate-300"></i>
+                    <span>View</span>
+                    <i data-lucide="chevron-down" class="w-3.5 h-3.5 text-slate-400"></i>
+                </button>
+                <div id="viewMenuDropdown" class="cv-new-dropdown hidden" style="left: 0; right: auto;">
+                    <button type="button" class="cv-dropdown-item" data-view-mode="xl" onclick="setExplorerView('xl')">
+                        <span class="cv-dropdown-dot"></span>
+                        <i data-lucide="square" class="w-4 h-4 text-slate-300"></i>
+                        <span>Extra large icons</span>
+                    </button>
+                    <button type="button" class="cv-dropdown-item" data-view-mode="lg" onclick="setExplorerView('lg')">
+                        <span class="cv-dropdown-dot"></span>
+                        <i data-lucide="grid-2x2" class="w-4 h-4 text-slate-300"></i>
+                        <span>Large icons</span>
+                    </button>
+                    <button type="button" class="cv-dropdown-item" data-view-mode="md" onclick="setExplorerView('md')">
+                        <span class="cv-dropdown-dot"></span>
+                        <i data-lucide="layout-grid" class="w-4 h-4 text-slate-300"></i>
+                        <span>Medium icons</span>
+                    </button>
+                    <button type="button" class="cv-dropdown-item" data-view-mode="sm" onclick="setExplorerView('sm')">
+                        <span class="cv-dropdown-dot"></span>
+                        <i data-lucide="grip" class="w-4 h-4 text-slate-300"></i>
+                        <span>Small icons</span>
+                    </button>
+                    <div class="cv-dropdown-sep"></div>
+                    <button type="button" class="cv-dropdown-item" data-view-mode="list" onclick="setExplorerView('list')">
+                        <span class="cv-dropdown-dot"></span>
+                        <i data-lucide="list" class="w-4 h-4 text-slate-300"></i>
+                        <span>List</span>
+                    </button>
+                    <button type="button" class="cv-dropdown-item" data-view-mode="details" onclick="setExplorerView('details')">
+                        <span class="cv-dropdown-dot"></span>
+                        <i data-lucide="align-justify" class="w-4 h-4 text-slate-300"></i>
+                        <span>Details</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- ••• More Menu -->
+            <div class="cv-new-menu-wrap">
+                <button type="button" id="moreMenuBtn" onclick="toggleExplorerMenu('moreMenuDropdown', event)" class="cv-tool-btn" title="See more options">
+                    <i data-lucide="more-horizontal" class="w-4 h-4"></i>
+                </button>
+                <div id="moreMenuDropdown" class="cv-new-dropdown hidden" style="left: 0; right: auto;">
+                    <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); selectAllFiles()">
+                        <i data-lucide="check-square" class="w-4 h-4 text-slate-300"></i>
+                        <span>Select all</span>
+                        <span class="cv-ctx-shortcut">Ctrl+A</span>
+                    </button>
+                    <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); clearSelection()">
+                        <i data-lucide="square" class="w-4 h-4 text-slate-300"></i>
+                        <span>Select none</span>
+                        <span class="cv-ctx-shortcut">Esc</span>
+                    </button>
+                    <div class="cv-dropdown-sep"></div>
+                    <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); downloadSelected()">
+                        <i data-lucide="download" class="w-4 h-4 text-sky-400"></i>
+                        <span>Download selected</span>
+                    </button>
+                    <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); openPropertiesSelected()">
+                        <i data-lucide="info" class="w-4 h-4 text-amber-400"></i>
+                        <span>Properties</span>
+                    </button>
+                    <div class="cv-dropdown-sep"></div>
+                    <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); window.location.reload()">
+                        <i data-lucide="rotate-cw" class="w-4 h-4 text-slate-300"></i>
+                        <span>Refresh</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <div class="cv-win-cmd-right">
+            {% if active_category != 'all' or search_query %}
+                <a href="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id) }}" class="cv-cmd-btn text-xs text-sky-300">
+                    <i data-lucide="x" class="w-3.5 h-3.5"></i> Clear Filter
+                </a>
+            {% endif %}
+            <span class="cv-status-pill">Approved</span>
+        </div>
+    </div>
+
+    <!-- 4. SPLIT PANE: LEFT WINDOWS 11 SIDEBAR + RIGHT CONTENT AREA -->
+    <div class="cv-win-split">
+
+        <!-- LEFT NAVIGATION SIDEBAR (Clean: Home, Created Folders, This PC only) -->
+        <aside class="cv-win-sidebar" aria-label="Explorer navigation">
+            <a href="{{ url_for('dashboard') }}"
+               class="cv-side-item {{ 'active' if is_root_home else '' }}">
+                <span class="cv-side-left">
+                    <i data-lucide="home" class="w-4 h-4 text-amber-400 flex-shrink-0"></i>
+                    <span class="cv-side-label">Home</span>
+                </span>
+            </a>
+
+            {% if folders and folders|length > 0 %}
+                <div class="cv-side-sep"></div>
+                <div class="cv-side-tree-head" style="color:#94a3b8; font-size:11px; text-transform:uppercase; letter-spacing:0.05em;">
+                    <span>Folders</span>
+                </div>
                 {% for fld in folders %}
-                    {% set is_this_folder = (current_view == 'personal' and current_folder and current_folder['id'] == fld['id']) %}
-                    <div class="explorer-tab group flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold {{ 'active shadow-sm' if is_this_folder else '' }}">
-                        <a href="{{ url_for('dashboard', folder_id=fld['id']) }}" class="flex items-center gap-1.5 truncate max-w-[150px]" title="{{ fld['name'] }}">
-                            <i data-lucide="{{ 'folder-open' if is_this_folder else 'folder' }}" class="w-3.5 h-3.5 text-indigo-400"></i>
-                            <span class="truncate">{{ fld['name'] }}</span>
-                            <span class="text-[10px] font-mono text-slate-400 px-1 rounded bg-slate-800/80">{{ fld['file_count'] }}</span>
+                    {% set is_this_folder = (current_view in ['vault', 'personal', 'home'] and current_folder and current_folder['id'] == fld['id']) %}
+                    <div class="cv-side-item group {{ 'active' if is_this_folder else '' }}">
+                        <a href="{{ url_for('dashboard', folder_id=fld['id']) }}"
+                           class="cv-side-left text-inherit no-underline"
+                           title="{{ fld['name'] }}">
+                            <i data-lucide="{{ 'folder-open' if is_this_folder else 'folder' }}" class="w-4 h-4 text-amber-400 flex-shrink-0"></i>
+                            <span class="cv-side-label">{{ fld['name'] }}</span>
                         </a>
-                        {% if is_this_folder %}
-                            <a href="{{ url_for('dashboard') }}" class="p-0.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition ml-1" title="Close folder tab (Return to Root Vault)">
-                                <i data-lucide="x" class="w-3 h-3"></i>
-                            </a>
-                        {% endif %}
+                        <div class="flex items-center gap-1 flex-shrink-0">
+                            <span class="cv-side-count">{{ fld['file_count'] }}</span>
+                            <form method="POST" action="{{ url_for('delete_folder_route', folder_id=fld['id']) }}" class="inline-flex" onsubmit="return confirm('Delete folder {{ fld['name'] }}? Files inside will return to your vault root.')">
+                                <button type="submit" class="cv-folder-del" style="padding: 2px;" title="Delete {{ fld['name'] }}" aria-label="Delete {{ fld['name'] }}">
+                                    <i data-lucide="trash-2" class="w-3 h-3"></i>
+                                </button>
+                            </form>
+                        </div>
                     </div>
                 {% endfor %}
+            {% endif %}
 
-                <!-- Tab: Common Disk (Public Drive) -->
-                <a href="{{ url_for('dashboard', view='common') }}" 
-                   class="explorer-tab flex items-center gap-2 px-4 py-2 text-xs font-semibold {{ 'active shadow-sm' if current_view == 'common' else '' }}"
-                   title="Common Disk: Universal shared storage accessible to all members">
-                    <i data-lucide="globe" class="w-3.5 h-3.5 text-cyan-400"></i>
-                    <span class="truncate max-w-[130px]">Common Disk</span>
-                    <span class="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">{{ common_stats['file_count'] }}</span>
-                </a>
+            <div class="cv-side-sep"></div>
 
-                <!-- Tab: Shared with Me -->
-                <a href="{{ url_for('dashboard', view='shared') }}" 
-                   class="explorer-tab flex items-center gap-2 px-4 py-2 text-xs font-semibold {{ 'active shadow-sm' if current_view == 'shared' else '' }}"
-                   title="Files shared directly with your Gmail ID">
-                    <i data-lucide="users" class="w-3.5 h-3.5 text-purple-400"></i>
-                    <span class="truncate max-w-[130px]">Shared with Me</span>
-                    <span class="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">{{ shared_count }}</span>
-                </a>
-
-                <!-- New Tab (+) Action Button -->
-                <button type="button" onclick="openModal('newFolderModal')" 
-                        class="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 border border-dashed border-slate-700/80 hover:border-slate-500 transition flex items-center gap-1 text-xs" 
-                        title="New Folder / New Explorer Tab">
-                    <i data-lucide="plus" class="w-3.5 h-3.5"></i>
-                </button>
-            </div>
-
-            <!-- Windows Explorer Header Pill -->
-            <div class="hidden md:flex items-center gap-2 pr-3 text-xs text-slate-500 font-medium">
-                <span class="w-2.5 h-2.5 rounded-full {{ 'bg-cyan-400' if current_view == 'common' else ('bg-purple-400' if current_view == 'shared' else 'bg-emerald-400') }} animate-pulse"></span>
-                <span>{{ 'Common Disk Drive' if current_view == 'common' else ('Shared Drive Mode' if current_view == 'shared' else 'File Explorer Mode') }}</span>
-            </div>
-        </div>
-
-        <!-- 2. WINDOWS EXPLORER NAVIGATION & BREADCRUMB ADDRESS BAR -->
-        <div class="p-3 bg-slate-900/90 border-b border-slate-800 flex flex-col md:flex-row items-center justify-between gap-3">
-            <div class="flex items-center gap-2 w-full md:w-auto">
-                <!-- Navigation Control Buttons -->
-                <div class="flex items-center gap-1 text-slate-400">
-                    <button type="button" onclick="window.history.back()" class="p-1.5 rounded-lg hover:bg-slate-800 hover:text-white transition" title="Back">
-                        <i data-lucide="arrow-left" class="w-4 h-4"></i>
-                    </button>
-                    <button type="button" onclick="window.history.forward()" class="p-1.5 rounded-lg hover:bg-slate-800 hover:text-white transition" title="Forward">
-                        <i data-lucide="arrow-right" class="w-4 h-4"></i>
-                    </button>
-                    <a href="{{ url_for('dashboard') }}" class="p-1.5 rounded-lg hover:bg-slate-800 hover:text-white transition" title="Up to Root Vault">
-                        <i data-lucide="arrow-up" class="w-4 h-4"></i>
-                    </a>
-                    <button type="button" onclick="window.location.reload()" class="p-1.5 rounded-lg hover:bg-slate-800 hover:text-white transition" title="Refresh">
-                        <i data-lucide="rotate-cw" class="w-4 h-4"></i>
-                    </button>
-                </div>
-
-                <!-- Breadcrumb Address Bar -->
-                <div class="flex-grow explorer-address-bar rounded-xl px-3.5 py-1.5 flex items-center gap-1.5 text-xs text-slate-300 min-w-[220px]">
-                    <span class="text-slate-500 flex items-center gap-1"><i data-lucide="monitor" class="w-3.5 h-3.5"></i> This PC</span>
-                    <span class="text-slate-600">›</span>
-                    <a href="{{ url_for('dashboard') }}" class="hover:text-brand-400 text-slate-300 font-medium transition flex items-center gap-1">
-                        <i data-lucide="cloud" class="w-3.5 h-3.5 text-brand-400"></i> CloudVault
-                    </a>
-                    {% if current_view == 'common' %}
-                        <span class="text-slate-600">›</span>
-                        <span class="text-cyan-300 font-bold flex items-center gap-1">
-                            <i data-lucide="globe" class="w-3.5 h-3.5 text-cyan-400"></i> Common Disk (Public Drive)
-                        </span>
-                    {% elif current_view == 'shared' %}
-                        <span class="text-slate-600">›</span>
-                        <span class="text-purple-300 font-bold flex items-center gap-1">
-                            <i data-lucide="users" class="w-3.5 h-3.5 text-purple-400"></i> Shared with Me
-                        </span>
-                    {% elif current_folder %}
-                        <span class="text-slate-600">›</span>
-                        <a href="{{ url_for('dashboard') }}" class="text-slate-400 hover:text-white">My Vault</a>
-                        <span class="text-slate-600">›</span>
-                        <span class="text-white font-bold flex items-center gap-1">
-                            <i data-lucide="folder-open" class="w-3.5 h-3.5 text-indigo-400"></i> {{ current_folder['name'] }}
-                        </span>
-                    {% else %}
-                        <span class="text-slate-600">›</span>
-                        <span class="text-white font-bold flex items-center gap-1">
-                            <i data-lucide="hard-drive" class="w-3.5 h-3.5 text-brand-400"></i> My Vault (Root)
-                        </span>
-                    {% endif %}
-                </div>
-            </div>
-
-            <!-- Integrated Search Bar -->
-            <form method="GET" action="{{ url_for('dashboard') }}" class="w-full md:w-80 relative">
-                {% if current_view != 'personal' %}
-                    <input type="hidden" name="view" value="{{ current_view }}">
-                {% endif %}
-                {% if current_folder_id %}
-                    <input type="hidden" name="folder_id" value="{{ current_folder_id }}">
-                {% endif %}
-                <input type="hidden" name="category" value="{{ active_category }}">
-                <input type="hidden" name="sort" value="{{ current_sort }}">
-                <span class="absolute inset-y-0 left-0 flex items-center pl-3.5 pointer-events-none text-slate-400">
-                    <i data-lucide="search" class="w-4 h-4"></i>
+            <!-- This PC Drive Tree (clickable like Windows 11!) -->
+            <a href="{{ url_for('dashboard', view='thispc') }}"
+               class="cv-side-item {{ 'active' if is_thispc else '' }}"
+               style="margin-top: 2px;">
+                <span class="cv-side-left">
+                    <i data-lucide="chevron-down" class="w-3.5 h-3.5 text-slate-400 flex-shrink-0"></i>
+                    <i data-lucide="monitor" class="w-4 h-4 text-sky-400 flex-shrink-0"></i>
+                    <span class="cv-side-label font-semibold">This PC</span>
                 </span>
-                <input type="text" name="q" value="{{ search_query }}" 
-                       placeholder="Search in {{ 'Common Disk' if current_view == 'common' else ('Shared with Me' if current_view == 'shared' else (current_folder['name'] if current_folder else 'My Vault')) }}..."
-                       class="w-full pl-10 pr-9 py-2 rounded-xl bg-slate-950 border border-slate-700/80 text-white placeholder-slate-500 text-xs focus:outline-none focus:border-brand-500 transition">
-                {% if search_query %}
-                    <a href="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, sort=current_sort) }}" class="absolute inset-y-0 right-0 flex items-center pr-3 text-slate-400 hover:text-white">
-                        <i data-lucide="x" class="w-4 h-4"></i>
+            </a>
+
+            <a href="{{ url_for('dashboard', view='vault') }}"
+               class="cv-side-item cv-side-sub {{ 'active' if is_vault_root else '' }}">
+                <span class="cv-side-left">
+                    <i data-lucide="hard-drive" class="w-3.5 h-3.5 text-sky-400 flex-shrink-0"></i>
+                    <span class="cv-side-label">My Vault (P:)</span>
+                </span>
+            </a>
+
+            <a href="{{ url_for('dashboard', view='common') }}"
+               class="cv-side-item cv-side-sub {{ 'active' if current_view == 'common' else '' }}">
+                <span class="cv-side-left">
+                    <i data-lucide="globe" class="w-3.5 h-3.5 text-cyan-400 flex-shrink-0"></i>
+                    <span class="cv-side-label">Common Disk (S:)</span>
+                </span>
+                <span class="cv-side-count">{{ common_stats['file_count'] }}</span>
+            </a>
+
+            <a href="{{ url_for('dashboard', view='shared') }}"
+               class="cv-side-item cv-side-sub {{ 'active' if current_view == 'shared' else '' }}">
+                <span class="cv-side-left">
+                    <i data-lucide="users" class="w-3.5 h-3.5 text-purple-400 flex-shrink-0"></i>
+                    <span class="cv-side-label">Shared with Me</span>
+                </span>
+                <span class="cv-side-count">{{ shared_count }}</span>
+            </a>
+        </aside>
+
+        <!-- RIGHT CONTENT PANE -->
+        <div class="cv-win-content">
+
+            <!-- Devices and drives (shown on Home & This PC) -->
+            {% if is_root_home or is_thispc %}
+            <div class="cv-drives-section" style="background: rgba(255,255,255,0.02); border-color: #262a34;">
+                <div class="cv-drives-header">
+                    <div class="cv-drives-title">
+                        <i data-lucide="chevron-down" class="w-4 h-4 text-slate-400"></i>
+                        <span>Devices and drives</span>
+                    </div>
+                    <span class="text-[11px] text-slate-400">2 drives</span>
+                </div>
+
+                <div class="cv-drives-grid">
+                    <a href="{{ url_for('dashboard', view='vault') }}" class="cv-drive-tile" title="Open My Vault (P:)">
+                        <div class="cv-hdd-icon">
+                            <div class="cv-hdd-body">
+                                <span class="cv-hdd-led {{ 'red' if quota_percent > 90 else ('amber' if quota_percent > 75 else '') }}"></span>
+                            </div>
+                            <div class="cv-hdd-badge">
+                                <i data-lucide="user" class="w-2.5 h-2.5"></i>
+                            </div>
+                        </div>
+                        <div class="cv-drive-info">
+                            <div class="cv-drive-name">
+                                <span class="truncate">My Vault (P:)</span>
+                            </div>
+                            <div class="cv-drive-bar-track">
+                                <div class="cv-drive-bar-fill {{ 'danger' if quota_percent > 90 else ('warn' if quota_percent > 75 else '') }}" style="width: {{ quota_percent if my_used == 0 else (quota_percent if quota_percent >= 2 else 2) }}%"></div>
+                            </div>
+                            <div class="cv-drive-sub">{{ my_free|format_bytes }} free of {{ my_quota|format_bytes }}</div>
+                        </div>
                     </a>
-                {% endif %}
-            </form>
-        </div>
 
-        <!-- 3. WINDOWS EXPLORER COMMAND TOOLBAR / RIBBON -->
-        <div class="px-4 py-2.5 bg-slate-950/60 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div class="flex flex-wrap items-center gap-2">
-                <!-- New Folder Button -->
-                <button type="button" onclick="openModal('newFolderModal')" class="px-3 py-1.5 rounded-xl font-semibold bg-indigo-600 hover:bg-indigo-500 text-white flex items-center gap-1.5 shadow-sm transition">
-                    <i data-lucide="folder-plus" class="w-3.5 h-3.5"></i> New Folder
-                </button>
-
-                <!-- New Document Options -->
-                <button type="button" onclick="openModal('newWordModal')" class="px-3 py-1.5 rounded-xl font-medium bg-blue-500/10 hover:bg-blue-500/20 text-blue-300 border border-blue-500/30 flex items-center gap-1.5 transition">
-                    <i data-lucide="file-text" class="w-3.5 h-3.5 text-blue-400"></i> Word
-                </button>
-                <button type="button" onclick="openModal('newExcelModal')" class="px-3 py-1.5 rounded-xl font-medium bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1.5 transition">
-                    <i data-lucide="sheet" class="w-3.5 h-3.5 text-emerald-400"></i> Excel
-                </button>
-                <button type="button" onclick="openModal('newPptModal')" class="px-3 py-1.5 rounded-xl font-medium bg-orange-500/10 hover:bg-orange-500/20 text-orange-300 border border-orange-500/30 flex items-center gap-1.5 transition">
-                    <i data-lucide="presentation" class="w-3.5 h-3.5 text-orange-400"></i> PowerPoint
-                </button>
-                <button type="button" onclick="openModal('newTextModal')" class="px-3 py-1.5 rounded-xl font-medium bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 flex items-center gap-1.5 transition">
-                    <i data-lucide="code" class="w-3.5 h-3.5 text-amber-400"></i> Note
-                </button>
-
-                <div class="h-4 w-[1px] bg-slate-700/60 mx-1 hidden sm:block"></div>
-
-                <!-- Upload Files Button -->
-                <button type="button" onclick="document.getElementById('fileInput').click()" class="px-3.5 py-1.5 rounded-xl font-semibold bg-brand-600 hover:bg-brand-500 text-white flex items-center gap-1.5 shadow-md shadow-brand-500/20 transition">
-                    <i data-lucide="upload" class="w-3.5 h-3.5"></i> Upload Files
-                </button>
-            </div>
-
-            <!-- View & Sort Controls -->
-            <div class="flex items-center gap-3">
-                <div class="flex items-center gap-1.5">
-                    <span class="text-slate-400 text-[11px] hidden sm:inline">Sort:</span>
-                    <select onchange="window.location.href=this.value" class="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-white text-xs focus:outline-none focus:border-brand-500 cursor-pointer">
-                        <option value="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, q=search_query, sort='newest') }}" {{ 'selected' if current_sort == 'newest' }}>Newest First</option>
-                        <option value="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, q=search_query, sort='oldest') }}" {{ 'selected' if current_sort == 'oldest' }}>Oldest First</option>
-                        <option value="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, q=search_query, sort='name_asc') }}" {{ 'selected' if current_sort == 'name_asc' }}>Name (A - Z)</option>
-                        <option value="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, q=search_query, sort='name_desc') }}" {{ 'selected' if current_sort == 'name_desc' }}>Name (Z - A)</option>
-                        <option value="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=active_category, q=search_query, sort='size_desc') }}" {{ 'selected' if current_sort == 'size_desc' }}>Size (Largest)</option>
-                    </select>
-                </div>
-
-                <!-- Grid vs List View Toggle -->
-                <div class="flex items-center p-0.5 rounded-xl bg-slate-950 border border-slate-800">
-                    <button type="button" id="gridViewBtn" onclick="switchView('grid')" title="Large Icons View" class="p-1.5 rounded-lg text-white bg-slate-800 transition">
-                        <i data-lucide="layout-grid" class="w-3.5 h-3.5"></i>
-                    </button>
-                    <button type="button" id="listViewBtn" onclick="switchView('list')" title="Details List View" class="p-1.5 rounded-lg text-slate-400 hover:text-white transition">
-                        <i data-lucide="list" class="w-3.5 h-3.5"></i>
-                    </button>
+                    <a href="{{ url_for('dashboard', view='common') }}" class="cv-drive-tile" title="Open Common Disk (Shared Drive)">
+                        <div class="cv-hdd-icon">
+                            <div class="cv-hdd-body">
+                                <span class="cv-hdd-led cyan"></span>
+                            </div>
+                            <div class="cv-hdd-badge common">
+                                <i data-lucide="globe" class="w-2.5 h-2.5"></i>
+                            </div>
+                        </div>
+                        <div class="cv-drive-info">
+                            <div class="cv-drive-name">
+                                <span class="truncate">Common Disk (S:)</span>
+                                <span class="cv-drive-tag">Shared</span>
+                            </div>
+                            <div class="cv-drive-bar-track">
+                                <div class="cv-drive-bar-fill common" style="width: {{ common_stats['quota_percent'] if cm_used == 0 else (common_stats['quota_percent'] if common_stats['quota_percent'] >= 2 else 2) }}%"></div>
+                            </div>
+                            <div class="cv-drive-sub">{{ cm_free|format_bytes }} free of {{ cm_quota|format_bytes }}</div>
+                        </div>
+                    </a>
                 </div>
             </div>
-        </div>
-
-        <!-- 4. CATEGORY FILTER PILLS -->
-        <div class="px-4 py-2 bg-slate-950/30 border-b border-slate-800/80 flex items-center gap-2 overflow-x-auto scrollbar-thin">
-            {% set categories = [
-                ('all', 'All Files', 'layers', 'text-slate-300'),
-                ('image', 'Images', 'image', 'text-pink-400'),
-                ('word', 'Word Docs', 'file-text', 'text-blue-400'),
-                ('powerpoint', 'PowerPoint', 'presentation', 'text-orange-400'),
-                ('spreadsheet', 'Spreadsheets', 'sheet', 'text-emerald-400'),
-                ('pdf', 'PDFs', 'file-text', 'text-rose-400'),
-                ('text', 'Code & Text', 'code', 'text-amber-400'),
-                ('media', 'Media', 'film', 'text-purple-400'),
-                ('archive', 'Archives', 'archive', 'text-cyan-400'),
-                ('other', 'Other', 'file', 'text-slate-400')
-            ] %}
-
-            {% for cat_key, cat_name, cat_icon, cat_color in categories %}
-                {% set is_active = (active_category == cat_key) %}
-                <a href="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id, category=cat_key, q=search_query, sort=current_sort) }}"
-                   class="px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-all
-                          {{ 'bg-brand-600 text-white shadow-sm' if is_active else 'bg-slate-900/60 text-slate-400 hover:text-white hover:bg-slate-800 border border-slate-800/60' }}">
-                    <i data-lucide="{{ cat_icon }}" class="w-3 h-3 {{ 'text-white' if is_active else cat_color }}"></i>
-                    {{ cat_name }}
-                </a>
-            {% endfor %}
-        </div>
-
-        <!-- 5. MAIN EXPLORER WORKSPACE BODY -->
-        <div class="p-5 space-y-6 min-h-[420px]">
+            {% endif %}
 
             <!-- Common Disk Storage & Info Banner -->
             {% if current_view == 'common' %}
@@ -357,30 +566,29 @@
             </div>
             {% endif %}
 
-            <!-- Folders Section (Shown in Root Vault) -->
-            {% if current_view == 'personal' and not current_folder and folders and folders|length > 0 %}
-            <div class="space-y-3">
+            <!-- Folders inside My Vault (P:) -->
+            {% if is_vault_root and folders and folders|length > 0 %}
+            <div class="space-y-2.5">
                 <div class="flex items-center justify-between">
-                    <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                        <i data-lucide="folder" class="w-4 h-4 text-indigo-400"></i> Folders (Click to open tab)
+                    <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                        <i data-lucide="folder" class="w-3.5 h-3.5 text-amber-400"></i> Folders
                     </h3>
                     <span class="text-[11px] text-slate-500 font-mono">{{ folders|length }} folder(s)</span>
                 </div>
-
-                <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+                <div class="cv-folder-grid">
                     {% for fld in folders %}
-                    <div class="group relative p-3.5 rounded-2xl bg-slate-900/80 hover:bg-slate-800/90 border border-slate-800 hover:border-indigo-500/50 transition-all flex flex-col justify-between cursor-pointer">
-                        <a href="{{ url_for('dashboard', folder_id=fld['id']) }}" class="space-y-2.5 block">
-                            <div class="w-12 h-12 rounded-xl bg-indigo-500/10 text-indigo-400 flex items-center justify-center group-hover:scale-105 transition">
-                                <i data-lucide="folder" class="w-7 h-7"></i>
+                    <div class="cv-folder-tile">
+                        <a href="{{ url_for('dashboard', folder_id=fld['id']) }}" class="cv-folder-tile-link">
+                            <div class="cv-folder-icon-box" style="background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.25); color: #fbbf24;">
+                                <i data-lucide="folder" class="w-5 h-5"></i>
                             </div>
-                            <div>
-                                <div class="text-xs font-bold text-white truncate" title="{{ fld['name'] }}">{{ fld['name'] }}</div>
-                                <div class="text-[10px] text-slate-400 font-mono mt-0.5">{{ fld['file_count'] }} file(s)</div>
+                            <div class="min-w-0">
+                                <div class="text-sm font-semibold text-white truncate" title="{{ fld['name'] }}">{{ fld['name'] }}</div>
+                                <div class="text-[11px] text-slate-400">{{ fld['file_count'] }} file(s)</div>
                             </div>
                         </a>
-                        <form method="POST" action="{{ url_for('delete_folder_route', folder_id=fld['id']) }}" class="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition" onsubmit="return confirm('Delete folder {{ fld['name'] }}? Files will remain in your vault.')">
-                            <button type="submit" class="p-1 text-slate-500 hover:text-rose-400 rounded-lg hover:bg-slate-800" title="Delete Folder">
+                        <form method="POST" action="{{ url_for('delete_folder_route', folder_id=fld['id']) }}" onsubmit="return confirm('Delete folder {{ fld['name'] }}? Files inside will return to My Vault root.')">
+                            <button type="submit" class="cv-folder-del" title="Delete {{ fld['name'] }}">
                                 <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
                             </button>
                         </form>
@@ -390,28 +598,60 @@
             </div>
             {% endif %}
 
-            <!-- Drag & Drop Upload Zone (Windows Explorer Drop Area) -->
+            <!-- Subfolders inside an opened folder (kept out of the left sidebar) -->
+            {% if current_folder and subfolders and subfolders|length > 0 %}
+            <div class="space-y-2.5">
+                <div class="flex items-center justify-between">
+                    <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                        <i data-lucide="folder" class="w-3.5 h-3.5 text-amber-400"></i> Subfolders
+                    </h3>
+                    <span class="text-[11px] text-slate-500 font-mono">{{ subfolders|length }} subfolder(s)</span>
+                </div>
+                <div class="cv-folder-grid">
+                    {% for fld in subfolders %}
+                    <div class="cv-folder-tile">
+                        <a href="{{ url_for('dashboard', folder_id=fld['id']) }}" class="cv-folder-tile-link">
+                            <div class="cv-folder-icon-box" style="background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.25); color: #fbbf24;">
+                                <i data-lucide="folder" class="w-5 h-5"></i>
+                            </div>
+                            <div class="min-w-0">
+                                <div class="text-sm font-semibold text-white truncate" title="{{ fld['name'] }}">{{ fld['name'] }}</div>
+                                <div class="text-[11px] text-slate-400">{{ fld['file_count'] }} file(s)</div>
+                            </div>
+                        </a>
+                        <form method="POST" action="{{ url_for('delete_folder_route', folder_id=fld['id']) }}" onsubmit="return confirm('Delete subfolder {{ fld['name'] }}? Files inside will return to your vault root.')">
+                            <button type="submit" class="cv-folder-del" title="Delete {{ fld['name'] }}">
+                                <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                            </button>
+                        </form>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+            {% endif %}
+
+            <!-- Compact Horizontal Drag & Drop Upload Strip (hidden on clean This PC view) -->
+            {% if not is_thispc %}
             <div>
                 <form id="uploadForm" action="{{ url_for('upload_file') }}" method="POST" enctype="multipart/form-data">
                     <input type="hidden" name="folder_id" value="{{ current_folder_id or '' }}">
                     <input type="hidden" name="is_common_disk" value="{{ '1' if current_view == 'common' else '' }}">
-                    <div id="dropZone" class="border-2 border-dashed border-slate-700/80 hover:border-brand-500 rounded-2xl p-6 text-center transition-all bg-slate-950/40 hover:bg-slate-950/70 cursor-pointer group">
+                    <div id="dropZone" class="cv-dropzone-bar">
                         <input type="file" id="fileInput" name="files" multiple class="hidden">
-                        
-                        <div class="max-w-md mx-auto space-y-2">
-                            <div class="w-11 h-11 rounded-2xl bg-brand-500/10 border border-brand-500/20 text-brand-400 flex items-center justify-center mx-auto group-hover:scale-110 transition-all">
-                                <i data-lucide="upload-cloud" class="w-6 h-6"></i>
+                        <div class="cv-dropzone-left">
+                            <div class="cv-dropzone-icon">
+                                <i data-lucide="upload-cloud" class="w-5 h-5"></i>
                             </div>
-
                             <div>
-                                <span class="text-xs font-bold text-white group-hover:text-brand-300 transition">
-                                    Click or drop files here to upload into: <span class="text-brand-400 underline">{{ 'Common Disk (Public Drive)' if current_view == 'common' else ('Shared with Me' if current_view == 'shared' else (current_folder['name'] if current_folder else 'My Vault (Root)')) }}</span>
-                                </span>
-                                <p class="text-[11px] text-slate-400 mt-0.5">
-                                    Supports all file types (Images, Word, Excel, PowerPoint, PDFs, Code, Media)
-                                </p>
+                                <div class="text-xs font-semibold text-white">
+                                    Drop files here or click to upload into <span class="text-brand-400">{{ 'Common Disk' if current_view == 'common' else ('Shared with Me' if current_view == 'shared' else (current_folder['name'] if current_folder else 'My Vault')) }}</span>
+                                </div>
+                                <div class="text-[11px] text-slate-400 mt-0.5">
+                                    Images, Word, Excel, PowerPoint, PDFs, Code, Media &amp; Archives
+                                </div>
                             </div>
                         </div>
+                        <span class="cv-btn-secondary">Browse Files</span>
                     </div>
 
                     <!-- Upload Progress Bar (hidden by default) -->
@@ -428,12 +668,14 @@
                     </div>
                 </form>
             </div>
+            {% endif %}
 
-    <!-- Files Container -->
+    <!-- Files Container (hidden on clean This PC view) -->
+    {% if not is_thispc %}
     {% if files and files|length > 0 %}
         
-        <!-- 1. GRID VIEW -->
-        <div id="filesGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+        <!-- 1. GRID VIEW (supports XL / LG / MD / SM icon modes) -->
+        <div id="filesGrid" class="cv-view-lg">
             {% for file in files %}
                 
                 <!-- Category Styling Specs -->
@@ -450,10 +692,25 @@
                 } %}
                 {% set badge = badge_info.get(file['category'], badge_info['other']) %}
 
-                <div class="glass-card rounded-2xl border border-slate-800 p-4 flex flex-col justify-between group relative overflow-hidden">
-                    
+                <div class="cv-file-item glass-card rounded-2xl border border-slate-800 p-4 flex flex-col justify-between group relative overflow-hidden cursor-pointer"
+                     data-file-id="{{ file['id'] }}"
+                     data-filename="{{ file['filename'] }}"
+                     data-category="{{ file['category'] }}"
+                     data-ext="{{ file['file_ext'] }}"
+                     data-size="{{ file['file_size']|format_bytes }}"
+                     data-is-common="{{ '1' if file.get('is_common_disk') else '0' }}"
+                     data-can-edit="{{ '1' if (file['user_id'] == user['id'] or session.get('role') == 'admin') else '0' }}"
+                     onclick="handleFileClick(event, this)"
+                     ondblclick="handleFileDblClick(event, this)"
+                     oncontextmenu="openFileContextMenu(event, this)">
+
+                    <!-- Windows 11 Hover Selection Checkbox -->
+                    <button type="button" class="cv-select-check" onclick="toggleFileCheckbox(event, this)" title="Select item" aria-label="Select {{ file['filename'] }}">
+                        <i data-lucide="check" class="w-3 h-3"></i>
+                    </button>
+
                     <!-- Top Category & Action Menu -->
-                    <div class="flex items-center justify-between mb-3">
+                    <div class="cv-card-top flex items-center justify-between mb-3 pl-5">
                         <div class="flex flex-wrap items-center gap-1">
                             <span class="px-2 py-0.5 rounded-lg text-[10px] font-bold uppercase tracking-wider {{ badge['bg'] }} {{ badge['text'] }} border {{ badge['border'] }} flex items-center gap-1">
                                 <i data-lucide="{{ badge['icon'] }}" class="w-3 h-3"></i> {{ badge['label'] }}
@@ -499,7 +756,7 @@
                     </div>
 
                     <!-- Visual Thumbnail / Icon Banner -->
-                    <div class="w-full h-32 rounded-xl bg-slate-950/70 border border-slate-800/80 mb-3 flex items-center justify-center overflow-hidden cursor-pointer"
+                    <div class="cv-thumb-box w-full h-32 rounded-xl bg-slate-950/70 border border-slate-800/80 mb-3 flex items-center justify-center overflow-hidden cursor-pointer"
                          onclick="openPreview('{{ file['id'] }}', '{{ file['filename']|replace("'", "\\'") }}', '{{ file['category'] }}', '{{ file['file_ext'] }}', '{{ file['file_size']|format_bytes }}')">
                         {% if file['category'] == 'image' %}
                             <img src="{{ url_for('preview_file', file_id=file['id']) }}" alt="{{ file['filename'] }}" loading="lazy" decoding="async" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300">
@@ -554,7 +811,7 @@
                     </div>
 
                     <!-- Action Buttons -->
-                    <div class="grid grid-cols-2 gap-2 pt-2 border-t border-slate-800/80">
+                    <div class="cv-card-footer-btns grid grid-cols-2 gap-2 pt-2 border-t border-slate-800/80">
                         <button type="button" onclick="openPreview('{{ file['id'] }}', '{{ file['filename']|replace("'", "\\'") }}', '{{ file['category'] }}', '{{ file['file_ext'] }}', '{{ file['file_size']|format_bytes }}')"
                                 class="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700 hover:text-white flex items-center justify-center gap-1.5 transition">
                             <i data-lucide="eye" class="w-3.5 h-3.5"></i> Preview
@@ -671,48 +928,142 @@
 
     {% else %}
         
-        <!-- Empty State (Inside Explorer Body) -->
-        <div class="glass-panel p-12 rounded-3xl border border-slate-800 text-center max-w-lg mx-auto my-6">
-            <div class="w-16 h-16 rounded-3xl bg-slate-800/80 text-slate-400 flex items-center justify-center mx-auto mb-4">
-                <i data-lucide="{{ 'folder-open' if current_folder else 'inbox' }}" class="w-8 h-8 text-indigo-400"></i>
-            </div>
-            <h3 class="text-lg font-semibold text-white">
-                {% if current_view == 'common' %}
-                    Common Disk is Empty
-                {% elif current_view == 'shared' %}
-                    No Shared Files Found
-                {% elif current_folder %}
-                    "{{ current_folder['name'] }}" is Empty
-                {% elif search_query or active_category != 'all' %}
-                    No Matching Files
-                {% else %}
-                    No Files Found
-                {% endif %}
-            </h3>
-            <p class="text-xs text-slate-400 mt-1.5 max-w-sm mx-auto leading-relaxed">
+        {% if not is_root_home and not is_thispc and not (subfolders and subfolders|length > 0) and not (is_vault_root and folders and folders|length > 0) %}
+        <!-- Clean Windows 11 Empty State (only shown inside folders/views or searches) -->
+        <div class="cv-win-empty">
+            <div class="cv-win-empty-title">
                 {% if search_query or active_category != 'all' %}
-                    No files matched your filter query "<span class="text-white">{{ search_query or active_category }}</span>".
-                {% elif current_view == 'common' %}
-                    The Common Disk currently has no files. Drag and drop files above or click Upload to share files publicly with all users.
+                    No matching items found.
                 {% elif current_view == 'shared' %}
-                    No files have been shared with your Gmail ID ({{ user['email'] }}) yet. When another user enters your Gmail ID in the Share dialog, their file will appear here.
-                {% elif current_folder %}
-                    This folder has no files yet. Drag and drop files above or click <span class="text-white font-semibold">Upload Files</span> to store files directly inside this folder.
+                    No shared files yet.
                 {% else %}
-                    Your vault is currently empty. Drag and drop files above or create a new document to start storing your files securely.
+                    This folder is empty.
+                {% endif %}
+            </div>
+            <p class="text-xs text-slate-400 max-w-sm mx-auto">
+                {% if search_query or active_category != 'all' %}
+                    No files matched "{{ search_query or active_category }}".
+                {% elif current_view == 'common' %}
+                    Drop files above or click Upload to share with everyone.
+                {% elif current_view == 'shared' %}
+                    Files shared with {{ user['email'] }} will appear here.
+                {% else %}
+                    Drop files above or click <strong class="text-slate-200">+ New</strong> / <strong class="text-slate-200">Upload</strong> to add items.
                 {% endif %}
             </p>
             {% if search_query or active_category != 'all' %}
-                <a href="{{ url_for('dashboard', folder_id=current_folder_id) }}" class="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-slate-800 text-white hover:bg-slate-700 transition">
+                <a href="{{ url_for('dashboard', view=current_view, folder_id=current_folder_id) }}" class="mt-4 cv-cmd-btn inline-flex" style="border-color:#334155;">
                     <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Reset Filters
                 </a>
             {% endif %}
         </div>
+        {% endif %}
 
     {% endif %}
+    {% endif %}
 
-        </div> <!-- End of 5. MAIN EXPLORER WORKSPACE BODY -->
-    </div> <!-- End of WINDOWS FILE EXPLORER WORKSPACE -->
+        </div> <!-- End Right Content Pane -->
+    </div> <!-- End Split Pane -->
+
+    <!-- 5. WINDOWS 11 BOTTOM STATUS BAR -->
+    <div class="cv-win-statusbar">
+        <div class="cv-status-group">
+            <span>{% if is_thispc %}2 drives{% else %}{{ files|length }} item{% if files|length != 1 %}s{% endif %}{% endif %}</span>
+            <span id="statusSelectedWrap" class="hidden items-center gap-3">
+                <span class="cv-status-sep"></span>
+                <span id="statusSelectedText" class="text-sky-300 font-medium">0 selected</span>
+            </span>
+            <span class="cv-status-sep"></span>
+            {% if current_view == 'common' %}
+                <span>{{ cm_used|format_bytes }} used &middot; {{ cm_free|format_bytes }} free of {{ cm_quota|format_bytes }}</span>
+            {% else %}
+                <span>{{ my_used|format_bytes }} used &middot; {{ my_free|format_bytes }} free of {{ my_quota|format_bytes }}</span>
+            {% endif %}
+        </div>
+        <div class="cv-status-group">
+            <span id="statusClipText" class="text-sky-400 hidden"></span>
+            <span>{{ 'Common Disk (S:)' if current_view == 'common' else ('Shared with Me' if current_view == 'shared' else 'My Vault (P:)') }}</span>
+        </div>
+    </div>
+
+</div> <!-- End WINDOWS 11 FILE EXPLORER SHELL -->
+
+<!-- Right-Click File Context Menu -->
+<div id="fileContextMenu" class="cv-context-menu hidden" role="menu">
+    <button type="button" class="cv-dropdown-item" onclick="ctxPreview()">
+        <i data-lucide="eye" class="w-4 h-4 text-sky-400"></i>
+        <span>Open / Preview</span>
+        <span class="cv-ctx-shortcut">Dbl-click</span>
+    </button>
+    <button type="button" class="cv-dropdown-item" onclick="ctxDownload()">
+        <i data-lucide="download" class="w-4 h-4 text-emerald-400"></i>
+        <span>Download</span>
+    </button>
+    <div class="cv-dropdown-sep"></div>
+    <button type="button" class="cv-dropdown-item" onclick="closeContextMenu(); clipboardAction('cut')">
+        <i data-lucide="scissors" class="w-4 h-4 text-slate-300"></i>
+        <span>Cut</span>
+        <span class="cv-ctx-shortcut">Ctrl+X</span>
+    </button>
+    <button type="button" class="cv-dropdown-item" onclick="closeContextMenu(); clipboardAction('copy')">
+        <i data-lucide="copy" class="w-4 h-4 text-slate-300"></i>
+        <span>Copy</span>
+        <span class="cv-ctx-shortcut">Ctrl+C</span>
+    </button>
+    <button type="button" id="ctxPasteBtn" class="cv-dropdown-item" onclick="closeContextMenu(); pasteClipboard()">
+        <i data-lucide="clipboard-paste" class="w-4 h-4 text-sky-400"></i>
+        <span>Paste here</span>
+        <span class="cv-ctx-shortcut">Ctrl+V</span>
+    </button>
+    <div class="cv-dropdown-sep"></div>
+    <button type="button" class="cv-dropdown-item" onclick="closeContextMenu(); renameSelected()">
+        <i data-lucide="type" class="w-4 h-4 text-slate-300"></i>
+        <span>Rename</span>
+        <span class="cv-ctx-shortcut">F2</span>
+    </button>
+    <button type="button" class="cv-dropdown-item" onclick="closeContextMenu(); shareSelected()">
+        <i data-lucide="share-2" class="w-4 h-4 text-indigo-400"></i>
+        <span>Share</span>
+    </button>
+    <button type="button" class="cv-dropdown-item" onclick="closeContextMenu(); openPropertiesSelected()">
+        <i data-lucide="info" class="w-4 h-4 text-amber-400"></i>
+        <span>Properties</span>
+    </button>
+    <div class="cv-dropdown-sep"></div>
+    <button type="button" class="cv-dropdown-item" style="color:#fb7185;" onclick="closeContextMenu(); deleteSelected()">
+        <i data-lucide="trash-2" class="w-4 h-4 text-rose-400"></i>
+        <span>Delete</span>
+        <span class="cv-ctx-shortcut">Del</span>
+    </button>
+</div>
+
+<!-- File Properties Modal -->
+<div id="propertiesModal" class="fixed inset-0 z-50 hidden flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md">
+    <div class="glass-panel w-full max-w-md rounded-2xl border border-slate-700 shadow-2xl p-5 space-y-4">
+        <div class="flex items-center justify-between pb-3 border-b border-slate-800">
+            <div class="flex items-center gap-2.5">
+                <div class="w-8 h-8 rounded-lg bg-amber-500/15 text-amber-400 flex items-center justify-center">
+                    <i data-lucide="info" class="w-4 h-4"></i>
+                </div>
+                <h3 class="text-sm font-bold text-white">File Properties</h3>
+            </div>
+            <button type="button" onclick="closeModal('propertiesModal')" class="text-slate-400 hover:text-white">
+                <i data-lucide="x" class="w-4 h-4"></i>
+            </button>
+        </div>
+        <div id="propertiesModalBody" class="space-y-2.5 text-xs text-slate-300">
+            Loading...
+        </div>
+        <div class="flex justify-end pt-2 border-t border-slate-800">
+            <button type="button" onclick="closeModal('propertiesModal')" class="cv-cmd-btn primary">OK</button>
+        </div>
+    </div>
+</div>
+
+<!-- Toast Feedback -->
+<div id="cvToast" class="cv-toast hidden">
+    <span id="cvToastText"></span>
+</div>
 
     <!-- MODAL 1: Create New Folder -->
     <div id="newFolderModal" class="fixed inset-0 z-50 hidden flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md">
@@ -1385,6 +1736,374 @@
 
         xhr.send(formData);
     }
+
+    // ==================== WINDOWS 11 EXPLORER ENGINE ====================
+    const CV_CURRENT_FOLDER_ID = {{ (current_folder_id or '')|tojson }};
+    const CV_IS_COMMON_VIEW = {{ (current_view == 'common')|tojson }};
+    const CV_CLIP_KEY = 'cloudvault_clipboard_v1';
+    const CV_VIEW_KEY = 'cloudvault_view_mode_v2';
+    const selectedFiles = new Set();
+
+    function showToast(msg, isError = false) {
+        const el = document.getElementById('cvToast');
+        const txt = document.getElementById('cvToastText');
+        if (!el || !txt) return;
+        txt.textContent = msg;
+        el.classList.toggle('error', !!isError);
+        el.classList.remove('hidden');
+        clearTimeout(el._timer);
+        el._timer = setTimeout(() => el.classList.add('hidden'), 2800);
+    }
+
+    // Dropdown menus (New / View / More)
+    function toggleExplorerMenu(menuId, e) {
+        if (e) e.stopPropagation();
+        closeContextMenu();
+        ['newMenuDropdown', 'viewMenuDropdown', 'moreMenuDropdown'].forEach(id => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            if (id === menuId) el.classList.toggle('hidden');
+            else el.classList.add('hidden');
+        });
+    }
+    function closeAllExplorerMenus() {
+        ['newMenuDropdown', 'viewMenuDropdown', 'moreMenuDropdown'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.classList.add('hidden');
+        });
+    }
+    function toggleNewMenu(e) { toggleExplorerMenu('newMenuDropdown', e); }
+    function closeNewMenu() { closeAllExplorerMenus(); }
+
+    // 6-mode Windows 11 View Switcher (xl, lg, md, sm, list, details)
+    function setExplorerView(mode) {
+        const grid = document.getElementById('filesGrid');
+        const list = document.getElementById('filesList');
+        localStorage.setItem(CV_VIEW_KEY, mode);
+
+        document.querySelectorAll('[data-view-mode]').forEach(btn => {
+            btn.classList.toggle('selected-mode', btn.dataset.viewMode === mode);
+        });
+        closeAllExplorerMenus();
+
+        if (!grid || !list) return;
+        if (mode === 'list' || mode === 'details') {
+            grid.classList.add('hidden');
+            list.classList.remove('hidden');
+        } else {
+            list.classList.add('hidden');
+            grid.classList.remove('hidden');
+            grid.className = 'cv-view-' + mode;
+        }
+    }
+
+    // Selection helpers
+    function getFileElById(id) {
+        return document.querySelector(`.cv-file-item[data-file-id="${id}"]`);
+    }
+
+    function updateToolbarAndStatus() {
+        const count = selectedFiles.size;
+        const canSingle = count === 1;
+        const canAny = count > 0;
+        const firstEl = canSingle ? getFileElById([...selectedFiles][0]) : null;
+        const canEditSingle = firstEl ? firstEl.dataset.canEdit === '1' : false;
+
+        document.getElementById('tbCutBtn').disabled = !canAny;
+        document.getElementById('tbCopyBtn').disabled = !canAny;
+        document.getElementById('tbRenameBtn').disabled = !(canSingle && canEditSingle);
+        document.getElementById('tbShareBtn').disabled = !canSingle;
+        document.getElementById('tbDeleteBtn').disabled = !canAny;
+
+        // Selection indicator in status bar
+        const wrap = document.getElementById('statusSelectedWrap');
+        const txt = document.getElementById('statusSelectedText');
+        if (wrap && txt) {
+            if (count > 0) {
+                wrap.classList.remove('hidden');
+                wrap.classList.add('flex');
+                txt.textContent = `${count} selected`;
+            } else {
+                wrap.classList.add('hidden');
+                wrap.classList.remove('flex');
+            }
+        }
+
+        // Visual selection class
+        document.querySelectorAll('.cv-file-item').forEach(el => {
+            el.classList.toggle('cv-selected', selectedFiles.has(el.dataset.fileId));
+        });
+
+        // Clipboard badge & cut dimming
+        const clip = readClipboard();
+        const pasteBtn = document.getElementById('tbPasteBtn');
+        const badge = document.getElementById('tbPasteBadge');
+        const clipText = document.getElementById('statusClipText');
+        const ctxPaste = document.getElementById('ctxPasteBtn');
+        const hasClip = clip && Array.isArray(clip.file_ids) && clip.file_ids.length > 0;
+
+        if (pasteBtn) {
+            pasteBtn.disabled = !hasClip;
+            pasteBtn.classList.toggle('paste-ready', hasClip);
+        }
+        if (ctxPaste) ctxPaste.disabled = !hasClip;
+        if (badge) {
+            badge.textContent = hasClip ? String(clip.file_ids.length) : '0';
+            badge.classList.toggle('hidden', !hasClip);
+        }
+        if (clipText) {
+            if (hasClip) {
+                clipText.textContent = `${clip.mode === 'cut' ? 'Cut' : 'Copied'}: ${clip.file_ids.length} item(s)`;
+                clipText.classList.remove('hidden');
+            } else {
+                clipText.classList.add('hidden');
+            }
+        }
+        const cutSet = new Set(hasClip && clip.mode === 'cut' ? clip.file_ids : []);
+        document.querySelectorAll('.cv-file-item').forEach(el => {
+            el.classList.toggle('cv-cut-pending', cutSet.has(el.dataset.fileId));
+        });
+    }
+
+    function handleFileClick(e, el) {
+        if (e.target.closest('button, a, form')) return;
+        const fid = el.dataset.fileId;
+        if (e.ctrlKey || e.metaKey) {
+            if (selectedFiles.has(fid)) selectedFiles.delete(fid);
+            else selectedFiles.add(fid);
+        } else {
+            selectedFiles.clear();
+            selectedFiles.add(fid);
+        }
+        updateToolbarAndStatus();
+    }
+
+    function toggleFileCheckbox(e, btn) {
+        e.stopPropagation();
+        const el = btn.closest('.cv-file-item');
+        if (!el) return;
+        const fid = el.dataset.fileId;
+        if (selectedFiles.has(fid)) selectedFiles.delete(fid);
+        else selectedFiles.add(fid);
+        updateToolbarAndStatus();
+    }
+
+    function handleFileDblClick(e, el) {
+        if (e.target.closest('button, a, form')) return;
+        openPreview(el.dataset.fileId, el.dataset.filename, el.dataset.category, el.dataset.ext, el.dataset.size);
+    }
+
+    function selectAllFiles() {
+        document.querySelectorAll('.cv-file-item').forEach(el => selectedFiles.add(el.dataset.fileId));
+        updateToolbarAndStatus();
+    }
+
+    function clearSelection() {
+        selectedFiles.clear();
+        updateToolbarAndStatus();
+    }
+
+    // Persistent Cut / Copy / Paste Clipboard (works across folders & drives!)
+    function readClipboard() {
+        try {
+            return JSON.parse(localStorage.getItem(CV_CLIP_KEY) || 'null');
+        } catch {
+            return null;
+        }
+    }
+
+    function clipboardAction(mode) {
+        if (selectedFiles.size === 0) return;
+        const ids = [...selectedFiles];
+        localStorage.setItem(CV_CLIP_KEY, JSON.stringify({ mode, file_ids: ids }));
+        updateToolbarAndStatus();
+        showToast(`${mode === 'cut' ? 'Cut' : 'Copied'} ${ids.length} item(s). Open a folder or drive and click Paste (Ctrl+V).`);
+    }
+
+    async function pasteClipboard() {
+        const clip = readClipboard();
+        if (!clip || !clip.file_ids || !clip.file_ids.length) return;
+        showToast(`${clip.mode === 'cut' ? 'Moving' : 'Copying'} ${clip.file_ids.length} item(s) in MongoDB...`);
+        try {
+            const resp = await fetch('/api/files/clipboard-paste', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    mode: clip.mode,
+                    file_ids: clip.file_ids,
+                    dest_folder_id: CV_CURRENT_FOLDER_ID || null,
+                    dest_is_common: CV_IS_COMMON_VIEW,
+                })
+            });
+            const data = await resp.json();
+            if (data.success) {
+                if (clip.mode === 'cut') localStorage.removeItem(CV_CLIP_KEY);
+                showToast(data.message);
+                setTimeout(() => window.location.reload(), 350);
+            } else {
+                showToast(data.message || 'Paste failed.', true);
+            }
+        } catch (err) {
+            showToast('Network error during paste.', true);
+        }
+    }
+
+    function renameSelected() {
+        if (selectedFiles.size !== 1) return;
+        const el = getFileElById([...selectedFiles][0]);
+        if (el) openRenameModal(el.dataset.fileId, el.dataset.filename);
+    }
+
+    function shareSelected() {
+        if (selectedFiles.size !== 1) return;
+        const el = getFileElById([...selectedFiles][0]);
+        if (el) openShareModal(el.dataset.fileId, el.dataset.filename, el.dataset.isCommon === '1');
+    }
+
+    function downloadSelected() {
+        if (selectedFiles.size === 0) { showToast('Select a file first.', true); return; }
+        [...selectedFiles].forEach((fid, idx) => {
+            setTimeout(() => {
+                const a = document.createElement('a');
+                a.href = '/download/' + fid;
+                a.download = '';
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+            }, idx * 250);
+        });
+    }
+
+    async function deleteSelected() {
+        if (selectedFiles.size === 0) return;
+        const ids = [...selectedFiles];
+        if (!confirm(`Delete ${ids.length} selected item(s) permanently from MongoDB?`)) return;
+        try {
+            const resp = await fetch('/api/files/bulk-delete', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ file_ids: ids })
+            });
+            const data = await resp.json();
+            if (data.success) {
+                showToast(data.message);
+                setTimeout(() => window.location.reload(), 300);
+            } else {
+                showToast(data.message || 'Delete failed.', true);
+            }
+        } catch (err) {
+            showToast('Network error during delete.', true);
+        }
+    }
+
+    async function openPropertiesSelected() {
+        if (selectedFiles.size !== 1) { showToast('Select 1 file to view properties.', true); return; }
+        const fid = [...selectedFiles][0];
+        const body = document.getElementById('propertiesModalBody');
+        body.innerHTML = '<div class="text-slate-400">Loading properties...</div>';
+        openModal('propertiesModal');
+        try {
+            const resp = await fetch('/api/files/' + fid + '/properties');
+            const data = await resp.json();
+            if (!data.success) {
+                body.innerHTML = `<div class="text-rose-400">${data.message}</div>`;
+                return;
+            }
+            const p = data.properties;
+            const rows = [
+                ['Name', p.filename],
+                ['Type', `${p.category} (.${p.file_ext})`],
+                ['MIME Type', p.mime_type],
+                ['Location', p.location],
+                ['Size', `${p.size_formatted} (${p.file_size.toLocaleString()} bytes)`],
+                ['Owner', p.owner],
+                ['Created', p.created_at],
+                ['Shared With', p.is_common_disk ? 'Everyone (Common Disk)' : `${p.shared_count} user(s)`],
+                ['Storage Engine', p.storage_engine],
+            ];
+            body.innerHTML = '';
+            rows.forEach(([k, v]) => {
+                const row = document.createElement('div');
+                row.className = 'flex justify-between gap-4 py-1 border-b border-slate-800/70';
+                const label = document.createElement('span');
+                label.className = 'text-slate-400 flex-shrink-0';
+                label.textContent = k;
+                const val = document.createElement('span');
+                val.className = 'text-white text-right break-all font-medium';
+                val.textContent = String(v);
+                row.appendChild(label);
+                row.appendChild(val);
+                body.appendChild(row);
+            });
+        } catch {
+            body.innerHTML = '<div class="text-rose-400">Could not load properties.</div>';
+        }
+    }
+
+    // Right-Click Context Menu
+    function openFileContextMenu(e, el) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeAllExplorerMenus();
+        const fid = el.dataset.fileId;
+        if (!selectedFiles.has(fid)) {
+            selectedFiles.clear();
+            selectedFiles.add(fid);
+            updateToolbarAndStatus();
+        }
+        const menu = document.getElementById('fileContextMenu');
+        menu.classList.remove('hidden');
+        lucide.createIcons({ root: menu });
+        const x = Math.min(e.clientX, window.innerWidth - 230);
+        const y = Math.min(e.clientY, window.innerHeight - 330);
+        menu.style.left = Math.max(8, x) + 'px';
+        menu.style.top = Math.max(8, y) + 'px';
+    }
+    function closeContextMenu() {
+        const m = document.getElementById('fileContextMenu');
+        if (m) m.classList.add('hidden');
+    }
+    function ctxPreview() {
+        closeContextMenu();
+        if (selectedFiles.size !== 1) return;
+        const el = getFileElById([...selectedFiles][0]);
+        if (el) openPreview(el.dataset.fileId, el.dataset.filename, el.dataset.category, el.dataset.ext, el.dataset.size);
+    }
+    function ctxDownload() {
+        closeContextMenu();
+        downloadSelected();
+    }
+
+    // Click outside & keyboard shortcuts (Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A, F2, Delete, Escape)
+    document.addEventListener('click', (e) => {
+        if (!e.target.closest('.cv-new-menu-wrap')) closeAllExplorerMenus();
+        if (!e.target.closest('#fileContextMenu')) closeContextMenu();
+    });
+    document.addEventListener('keydown', (e) => {
+        const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+        const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+        if (e.key === 'Escape') {
+            closeAllExplorerMenus();
+            closeContextMenu();
+            if (!typing) clearSelection();
+            return;
+        }
+        if (typing) return;
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') { e.preventDefault(); clipboardAction('copy'); }
+        else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') { e.preventDefault(); clipboardAction('cut'); }
+        else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') { e.preventDefault(); pasteClipboard(); }
+        else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') { e.preventDefault(); selectAllFiles(); }
+        else if (e.key === 'F2') { e.preventDefault(); renameSelected(); }
+        else if (e.key === 'Delete') { deleteSelected(); }
+    });
+
+    // Init saved view mode & clipboard badge on load
+    (function initExplorerState() {
+        const saved = localStorage.getItem(CV_VIEW_KEY) || 'lg';
+        setExplorerView(saved);
+        updateToolbarAndStatus();
+        lucide.createIcons();
+    })();
 </script>
 {% endblock %}
 

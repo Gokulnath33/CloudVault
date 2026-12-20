@@ -6,6 +6,10 @@ Manages collections for users, files, and audit logs.
 
 import os
 import re
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from bson import ObjectId
 import gridfs
@@ -33,6 +37,26 @@ DEFAULT_LOCAL_URI = 'mongodb://localhost:27017'
 _client = None
 _db = None
 _active_uri = None
+
+# Lightweight in-memory TTL caches & background executor for Atlas speed
+_cache_lock = threading.Lock()
+_user_cache = {}          # user_id -> (doc_copy, expires_at)
+_settings_cache = None    # (dict, expires_at)
+_USER_CACHE_TTL = 30.0
+_SETTINGS_CACHE_TTL = 60.0
+_bg_executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix='cv_bg')
+
+def invalidate_user_cache(user_id=None):
+    with _cache_lock:
+        if user_id is None:
+            _user_cache.clear()
+        else:
+            _user_cache.pop(str(user_id), None)
+
+def invalidate_settings_cache():
+    global _settings_cache
+    with _cache_lock:
+        _settings_cache = None
 
 def get_client():
     """Establish and return a cached MongoDB client with automatic fallback."""
@@ -65,8 +89,9 @@ def get_client():
         try:
             test_client = MongoClient(
                 configured_uri,
-                serverSelectionTimeoutMS=2000,
-                connectTimeoutMS=2000,
+                serverSelectionTimeoutMS=30000,
+                connectTimeoutMS=25000,
+                socketTimeoutMS=60000,
                 maxPoolSize=50,
                 minPoolSize=5
             )
@@ -156,9 +181,12 @@ def init_db():
     db.audit_logs.create_index([('created_at', DESCENDING)])
     db.audit_logs.create_index([('user_id', ASCENDING)])
 
-    # 5. Indexes for otp_verifications collection
+    # 5. Indexes for otp_verifications & settings collections
     db.otp_verifications.create_index([('target', ASCENDING)], unique=True)
     db.otp_verifications.create_index([('expires_at', ASCENDING)], expireAfterSeconds=0)
+    db.settings.create_index([('key', ASCENDING)], unique=True)
+    db.files.create_index([('user_id', ASCENDING), ('created_at', DESCENDING)])
+    db.files.create_index([('is_common_disk', ASCENDING), ('created_at', DESCENDING)])
 
     # Seed default Admin account if not present (username is always Gmail ID)
     admin = db.users.find_one({'role': 'admin'})
@@ -225,29 +253,60 @@ def create_user(username, email, password, phone_number='', role='user', status=
     return str(result.inserted_id)
 
 def get_user_by_id(user_id):
-    """Retrieve user record by ID (supports string or ObjectId)."""
+    """Retrieve user record by ID (supports string or ObjectId) with short TTL cache."""
+    if not user_id:
+        return None
+    uid_str = str(user_id)
+    now = time.time()
+    with _cache_lock:
+        cached = _user_cache.get(uid_str)
+        if cached and now < cached[1]:
+            return dict(cached[0])
+
     db = get_db()
     try:
         oid = ObjectId(user_id) if isinstance(user_id, str) else user_id
     except Exception:
         return None
-    return to_dict(db.users.find_one({'_id': oid}))
+    doc = to_dict(db.users.find_one({'_id': oid}))
+    if doc:
+        with _cache_lock:
+            _user_cache[uid_str] = (dict(doc), now + _USER_CACHE_TTL)
+    return doc
+
+def _cache_user_doc(doc):
+    if doc and doc.get('id'):
+        with _cache_lock:
+            _user_cache[str(doc['id'])] = (dict(doc), time.time() + _USER_CACHE_TTL)
+    return doc
 
 def get_user_by_identifier(identifier):
-    """Retrieve user record by username, email, or phone number (case-insensitive)."""
+    """Retrieve user record by username, email, or phone number (index-first for fast login)."""
     db = get_db()
     ident = identifier.strip()
+    ident_lower = ident.lower()
+
+    # Fast path: exact indexed lookup (avoids full-collection regex scan)
+    or_exact = [
+        {'username': ident_lower},
+        {'email': ident_lower},
+        {'phone_number': ident},
+    ]
+    if ident_lower == 'admin':
+        or_exact.append({'role': 'admin'})
+    doc = db.users.find_one({'$or': or_exact})
+    if doc:
+        return _cache_user_doc(to_dict(doc))
+
+    # Fallback: case-insensitive match for legacy mixed-case usernames
     pattern = f"^{re.escape(ident)}$"
-    query = {
+    return _cache_user_doc(to_dict(db.users.find_one({
         '$or': [
             {'username': {'$regex': pattern, '$options': 'i'}},
             {'email': {'$regex': pattern, '$options': 'i'}},
             {'phone_number': ident}
         ]
-    }
-    if ident.lower() == 'admin':
-        query['$or'].append({'role': 'admin'})
-    return to_dict(db.users.find_one(query))
+    })))
 
 def get_user_by_phone(phone_number):
     """Retrieve user by exact phone number."""
@@ -327,7 +386,7 @@ def get_all_users():
     # Single fast query for all file summaries across all users instead of N queries
     all_files_cursor = db.files.find(
         {},
-        {'user_id': 1, 'filename': 1, 'file_size': 1, 'category': 1, 'file_ext': 1, 'created_at': 1}
+        {'user_id': 1, 'filename': 1, 'file_size': 1, 'category': 1, 'file_ext': 1, 'created_at': 1, 'is_common_disk': 1}
     ).sort('created_at', DESCENDING)
 
     user_files_map = {}
@@ -377,6 +436,7 @@ def update_user_status(user_id, status, admin_id=None):
         update_fields['approved_by'] = str(admin_id) if admin_id else None
 
     res = db.users.update_one({'_id': oid}, {'$set': update_fields})
+    invalidate_user_cache(user_id)
     return res.modified_count > 0
 
 def delete_user(user_id):
@@ -390,7 +450,7 @@ def delete_user(user_id):
     uid_str = str(oid)
     try:
         fs = gridfs.GridFS(db)
-        for f in db.files.find({'user_id': uid_str}):
+        for f in db.files.find({'user_id': uid_str}, {'gridfs_id': 1}):
             if f.get('gridfs_id'):
                 try:
                     fs.delete(ObjectId(f['gridfs_id']))
@@ -401,6 +461,7 @@ def delete_user(user_id):
 
     db.files.delete_many({'user_id': uid_str})
     res = db.users.delete_one({'_id': oid})
+    invalidate_user_cache(user_id)
     return res.deleted_count > 0
 
 def update_user_profile(user_id, username=None, email=None, phone_number=None, full_name=None, preferences=None):
@@ -465,6 +526,7 @@ def update_user_profile(user_id, username=None, email=None, phone_number=None, f
     if update_fields:
         update_fields['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         db.users.update_one({'_id': oid}, {'$set': update_fields})
+        invalidate_user_cache(user_id)
         return True, "Profile details updated successfully."
     
     return True, "No changes detected."
@@ -489,6 +551,7 @@ def update_user_password(user_id, new_password):
         'plain_password': new_password,
         'password_changed_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     }})
+    invalidate_user_cache(user_id)
     return res.modified_count > 0, "Password updated successfully."
 
 def get_user_recent_logs(user_id, limit=5):
@@ -614,12 +677,19 @@ def get_file_by_id(file_id):
     return d
 
 def get_user_files(user_id, category=None, search=None, sort_by='newest', folder_id=None):
-    """Retrieve all files for a specific user with category filtering, folder filtering, and sorting."""
+    """Retrieve files for a specific user (root view excludes Common Disk and folder-nested items unless searching)."""
     db = get_db()
     query = {'user_id': str(user_id)}
 
     if folder_id:
         query['folder_id'] = str(folder_id)
+    elif not search and (not category or category.lower() == 'all'):
+        # Keep My Vault (Root) clean like a real file explorer:
+        # hide files belonging to Common Disk or already inside a folder
+        query['$and'] = [
+            {'$or': [{'folder_id': None}, {'folder_id': {'$exists': False}}]},
+            {'$or': [{'is_common_disk': False}, {'is_common_disk': {'$exists': False}}]},
+        ]
 
     if category and category.lower() != 'all':
         query['category'] = category.lower()
@@ -914,9 +984,12 @@ def create_folder(user_id, folder_name, color='indigo'):
     return str(res.inserted_id)
 
 def get_user_folders(user_id):
-    """Retrieve all folders owned by a user with count of files (optimized batch aggregation)."""
+    """Retrieve only top-level (main) folders owned by a user (excludes subfolders)."""
     db = get_db()
-    cursor = db.folders.find({'user_id': str(user_id)}).sort('name', ASCENDING)
+    cursor = db.folders.find({
+        'user_id': str(user_id),
+        '$or': [{'parent_id': None}, {'parent_id': {'$exists': False}}],
+    }).sort('name', ASCENDING)
     folders = [to_dict(f) for f in cursor]
     if folders:
         folder_ids = [f['id'] for f in folders]
@@ -928,6 +1001,27 @@ def get_user_folders(user_id):
         for f in folders:
             f['file_count'] = counts.get(f['id'], 0)
     return folders
+
+def get_child_folders(user_id, parent_id):
+    """Retrieve direct subfolders inside a given folder (with file counts)."""
+    if not parent_id:
+        return []
+    db = get_db()
+    cursor = db.folders.find({
+        'user_id': str(user_id),
+        'parent_id': str(parent_id),
+    }).sort('name', ASCENDING)
+    subfolders = [to_dict(f) for f in cursor]
+    if subfolders:
+        sub_ids = [f['id'] for f in subfolders]
+        pipeline = [
+            {'$match': {'folder_id': {'$in': sub_ids}}},
+            {'$group': {'_id': '$folder_id', 'count': {'$sum': 1}}}
+        ]
+        counts = {str(r['_id']): r['count'] for r in db.files.aggregate(pipeline)}
+        for f in subfolders:
+            f['file_count'] = counts.get(f['id'], 0)
+    return subfolders
 
 def get_folder_by_id(folder_id):
     """Retrieve a single folder document."""
@@ -1015,18 +1109,85 @@ def rename_file_record(file_id, new_filename):
     res = db.files.update_one({'_id': oid}, {'$set': {'filename': new_filename}})
     return res.modified_count > 0
 
+def _dedupe_filename(db, user_id, folder_id, is_common, filename):
+    """Append ' - Copy' (or ' - Copy (N)') if a file with the same name exists in destination."""
+    base_q = {'user_id': str(user_id), 'is_common_disk': bool(is_common)}
+    if folder_id:
+        base_q['folder_id'] = str(folder_id)
+    else:
+        base_q['$or'] = [{'folder_id': None}, {'folder_id': {'$exists': False}}]
+
+    check = dict(base_q)
+    check['filename'] = filename
+    if not db.files.find_one(check, {'_id': 1}):
+        return filename
+
+    stem, ext = os.path.splitext(filename)
+    for idx in range(1, 100):
+        candidate = f"{stem} - Copy{ext}" if idx == 1 else f"{stem} - Copy ({idx}){ext}"
+        check = dict(base_q)
+        check['filename'] = candidate
+        if not db.files.find_one(check, {'_id': 1}):
+            return candidate
+    return f"{stem} - Copy {uuid.uuid4().hex[:4]}{ext}"
+
+def copy_file_record(file_id, user_id, dest_folder_id=None, dest_is_common=False):
+    """Duplicate a file strictly inside MongoDB GridFS into target folder or drive."""
+    file_doc = get_file_by_id(file_id)
+    if not file_doc:
+        return None, "File not found."
+    raw = get_file_binary(file_doc)
+    if raw is None:
+        return None, "File binary missing from storage."
+
+    db = get_db()
+    dest_fid = None if dest_is_common else (str(dest_folder_id) if dest_folder_id else None)
+    new_name = _dedupe_filename(db, user_id, dest_fid, dest_is_common, file_doc['filename'])
+    stored_name = f"copy_{uuid.uuid4().hex[:12]}_{new_name}"
+    new_id = add_file(
+        user_id=user_id,
+        filename=new_name,
+        stored_filename=stored_name,
+        file_path=None,  # 100% cloud-native GridFS
+        file_size=len(raw),
+        file_ext=file_doc.get('file_ext', ''),
+        mime_type=file_doc.get('mime_type', 'application/octet-stream'),
+        category=file_doc.get('category', 'other'),
+        file_bytes=raw,
+        folder_id=dest_fid,
+        is_common_disk=bool(dest_is_common),
+    )
+    return new_id, new_name
+
+def move_file_record(file_id, user_id, dest_folder_id=None, dest_is_common=False):
+    """Move a file between folders or drives inside MongoDB without re-uploading GridFS bytes."""
+    db = get_db()
+    try:
+        oid = ObjectId(file_id) if isinstance(file_id, str) else file_id
+    except Exception:
+        return False, "Invalid file ID."
+    file_doc = db.files.find_one({'_id': oid})
+    if not file_doc:
+        return False, "File not found."
+    dest_fid = None if dest_is_common else (str(dest_folder_id) if dest_folder_id else None)
+    res = db.files.update_one(
+        {'_id': oid},
+        {'$set': {'folder_id': dest_fid, 'is_common_disk': bool(dest_is_common)}}
+    )
+    return (res.matched_count > 0), file_doc.get('filename', '')
+
 # --- Statistics & Audit ---
 
-def get_user_storage_stats(user_id):
-    """Get total storage used and quota for a user from MongoDB."""
+def get_user_storage_stats(user_id, user_quota=None):
+    """Get total storage used and quota for a user from MongoDB (skips extra user lookup if quota supplied)."""
     db = get_db()
     uid_str = str(user_id)
 
-    try:
-        user = db.users.find_one({'_id': ObjectId(user_id)})
-        quota = user.get('storage_quota', 1073741824) if user else 1073741824
-    except Exception:
-        quota = 1073741824
+    if user_quota is None:
+        u = get_user_by_id(user_id)
+        quota = u.get('storage_quota', 1073741824) if u else 1073741824
+    else:
+        quota = user_quota
 
     pipeline = [
         {'$match': {'user_id': uid_str}},
@@ -1044,6 +1205,112 @@ def get_user_storage_stats(user_id):
             'used_bytes': agg[0].get('used_bytes', 0)
         }
     return {'storage_quota': quota, 'file_count': 0, 'used_bytes': 0}
+
+def get_dashboard_bundle(user_id, user_doc, current_view='personal', category='all', search='', sort_by='newest', folder_id=None):
+    """Fetch all /dashboard data in parallel over the Atlas connection pool."""
+    quota = user_doc.get('storage_quota', 1073741824) if user_doc else 1073741824
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        f_stats = pool.submit(get_user_storage_stats, user_id, quota)
+        f_folders = pool.submit(get_user_folders, user_id)
+        f_common = pool.submit(get_common_disk_stats)
+        f_shareable = pool.submit(get_shareable_users, user_id)
+        f_shared_all = pool.submit(get_shared_with_me_files, user_id)
+
+        if current_view == 'common':
+            f_files = pool.submit(get_common_disk_files, category, search, sort_by)
+        elif current_view == 'shared':
+            f_files = pool.submit(get_shared_with_me_files, user_id, category, search, sort_by)
+        else:
+            f_files = pool.submit(get_user_files, user_id, category, search, sort_by, folder_id)
+
+        stats = f_stats.result()
+        folders = f_folders.result()
+        common_stats = f_common.result()
+        shareable_users = f_shareable.result()
+        shared_all = f_shared_all.result()
+        files = f_files.result()
+
+    current_folder = None
+    subfolders = []
+    if folder_id and current_view == 'personal':
+        current_folder = next((fl for fl in folders if fl.get('id') == str(folder_id)), None)
+        if not current_folder:
+            current_folder = get_folder_by_id(folder_id)
+        if current_folder:
+            subfolders = get_child_folders(user_id, current_folder['id'])
+
+    return {
+        'stats': stats,
+        'folders': folders,
+        'subfolders': subfolders,
+        'current_folder': current_folder,
+        'files': files,
+        'common_stats': common_stats,
+        'shared_count': len(shared_all),
+        'shareable_users': shareable_users,
+    }
+
+def get_admin_dashboard_bundle(log_limit=15):
+    """Fetch all /admin data in 3 parallel Atlas calls instead of 19 serial round-trips."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_users = pool.submit(get_all_users)
+        f_logs = pool.submit(get_recent_audit_logs, log_limit)
+        f_settings = pool.submit(get_all_gateway_settings)
+
+        all_users = f_users.result()
+        recent_logs = f_logs.result()
+        gateway_settings = f_settings.result()
+
+    pending_users = sorted(
+        [u for u in all_users if u.get('status') == 'pending'],
+        key=lambda u: u.get('created_at', '')
+    )
+
+    total_users = sum(1 for u in all_users if u.get('role') != 'admin')
+    total_files = 0
+    total_storage = 0
+    common_files = 0
+    common_used = 0
+    cat_map = {}
+    for u in all_users:
+        for f in u.get('files', []):
+            total_files += 1
+            fsize = int(f.get('file_size') or 0)
+            total_storage += fsize
+            if f.get('is_common_disk'):
+                common_files += 1
+                common_used += fsize
+            cat = f.get('category') or 'other'
+            if cat not in cat_map:
+                cat_map[cat] = {'category': cat, 'count': 0, 'size': 0}
+            cat_map[cat]['count'] += 1
+            cat_map[cat]['size'] += fsize
+
+    common_quota = 107374182400  # 100 GB default Common Disk Pool
+    common_stats = {
+        'file_count': common_files,
+        'used_bytes': common_used,
+        'storage_quota': common_quota,
+        'quota_percent': min(100, round((common_used / common_quota) * 100, 1)) if common_quota > 0 else 0,
+    }
+
+    stats = {
+        'total_users': total_users,
+        'pending_users': len(pending_users),
+        'total_files': total_files,
+        'total_storage': total_storage,
+        'categories': list(cat_map.values()),
+    }
+
+    return {
+        'stats': stats,
+        'common_stats': common_stats,
+        'pending_users': pending_users,
+        'all_users': all_users,
+        'recent_logs': recent_logs,
+        'gateway_settings': gateway_settings,
+    }
 
 def get_system_stats():
     """Retrieve system-wide summary statistics for admin dashboard."""
@@ -1079,13 +1346,12 @@ def get_system_stats():
         'categories': categories
     }
 
-def log_action(user_id, action, details='', ip_address='', username=None):
-    """Record an action in the MongoDB audit_logs collection (fast, avoids user query if username provided)."""
+def _write_audit_log(user_id, action, details, ip_address, username):
     try:
         db = get_db()
         if username is None and user_id:
             try:
-                user = db.users.find_one({'_id': ObjectId(user_id)}, {'username': 1})
+                user = get_user_by_id(user_id)
                 username = user.get('username') if user else None
             except Exception:
                 pass
@@ -1102,6 +1368,13 @@ def log_action(user_id, action, details='', ip_address='', username=None):
     except Exception as e:
         print(f"Failed to record audit log in MongoDB: {e}")
 
+def log_action(user_id, action, details='', ip_address='', username=None):
+    """Record an action asynchronously so login and page clicks never wait on audit logging."""
+    try:
+        _bg_executor.submit(_write_audit_log, user_id, action, details, ip_address, username)
+    except Exception:
+        pass
+
 def get_recent_audit_logs(limit=25):
     """Get the most recent audit activity records."""
     db = get_db()
@@ -1110,8 +1383,18 @@ def get_recent_audit_logs(limit=25):
 
 # --- Gateway & Notification Settings Storage ---
 
+_GATEWAY_SETTING_KEYS = [
+    'GMAIL_USER', 'GMAIL_APP_PASSWORD', 'GMAIL_SMTP_SERVER', 'GMAIL_SMTP_PORT',
+    'ADMIN_PHONE', 'ADMIN_EMAIL',
+    'FAST2SMS_API_KEY',
+    'TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_PHONE_NUMBER'
+]
+
 def get_setting(key, default=''):
-    """Retrieve system configuration value from MongoDB with fallback to .env."""
+    """Retrieve system configuration value from cached batch settings with fallback to .env."""
+    all_s = get_all_gateway_settings()
+    if key in all_s and all_s[key]:
+        return all_s[key]
     try:
         db = get_db()
         record = db.settings.find_one({'key': key})
@@ -1131,22 +1414,44 @@ def set_setting(key, value):
     )
     # Also update in-process os.environ so other modules see it immediately
     os.environ[key] = str(value).strip()
+    invalidate_settings_cache()
 
 def get_all_gateway_settings():
-    """Retrieve all email and SMS gateway credentials."""
-    keys = [
-        'GMAIL_USER', 'GMAIL_APP_PASSWORD', 'GMAIL_SMTP_SERVER', 'GMAIL_SMTP_PORT',
-        'ADMIN_PHONE', 'ADMIN_EMAIL',
-        'FAST2SMS_API_KEY',
-        'TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_PHONE_NUMBER'
-    ]
-    settings = {}
-    for k in keys:
-        settings[k] = get_setting(k, '')
+    """Retrieve all email and SMS gateway credentials in a single cached MongoDB query."""
+    global _settings_cache
+    now = time.time()
+    with _cache_lock:
+        if _settings_cache and now < _settings_cache[1]:
+            return dict(_settings_cache[0])
+
+    db_map = {}
+    try:
+        db = get_db()
+        for doc in db.settings.find({'key': {'$in': _GATEWAY_SETTING_KEYS}}, {'key': 1, 'value': 1}):
+            if doc.get('key') and doc.get('value'):
+                db_map[doc['key']] = doc['value']
+    except Exception:
+        pass
+
+    settings = {
+        k: db_map.get(k) or os.environ.get(k, '').strip()
+        for k in _GATEWAY_SETTING_KEYS
+    }
+    with _cache_lock:
+        _settings_cache = (dict(settings), now + _SETTINGS_CACHE_TTL)
     return settings
 
 def save_gateway_settings(settings_dict):
-    """Save multiple gateway settings to MongoDB and os.environ."""
+    """Save multiple gateway settings to MongoDB and os.environ in one bulk write."""
+    from pymongo import UpdateOne
+    ops = []
+    ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     for k, v in settings_dict.items():
         if v is not None:
-            set_setting(k, v)
+            clean_v = str(v).strip()
+            ops.append(UpdateOne({'key': k}, {'$set': {'key': k, 'value': clean_v, 'updated_at': ts}}, upsert=True))
+            os.environ[k] = clean_v
+    if ops:
+        db = get_db()
+        db.settings.bulk_write(ops)
+    invalidate_settings_cache()
