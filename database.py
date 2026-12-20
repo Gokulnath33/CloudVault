@@ -562,41 +562,53 @@ def get_user_recent_logs(user_id, limit=5):
 
 # --- File Operations (Stored directly in MongoDB Cluster GridFS) ---
 
-def add_file(user_id, filename, stored_filename, file_path, file_size, file_ext, mime_type, category, file_bytes=None, folder_id=None, is_common_disk=False):
+def add_file(user_id, filename, stored_filename, file_path, file_size, file_ext, mime_type, category, file_bytes=None, folder_id=None, is_common_disk=False, file_stream=None):
     """
     Record a file in MongoDB and store its physical binary bytes directly inside
     the MongoDB cluster using GridFS (fs.files and fs.chunks).
     Supports personal vault storage, folder organization, and public Common Disk.
+    Streams file_stream directly into GridFS to avoid high RAM usage on cloud hosts.
     """
     db = get_db()
     gridfs_id = None
 
     # Save binary directly to MongoDB GridFS
-    try:
-        fs = gridfs.GridFS(db)
-        if file_bytes is not None:
-            gridfs_id = fs.put(
-                file_bytes,
-                filename=filename,
-                content_type=mime_type,
-                user_id=str(user_id)
-            )
-        elif file_path:
+    fs = gridfs.GridFS(db)
+    if file_stream is not None:
+        try:
+            if hasattr(file_stream, 'seek'):
+                file_stream.seek(0)
+        except Exception:
+            pass
+        gridfs_id = fs.put(
+            file_stream,
+            filename=filename,
+            content_type=mime_type,
+            user_id=str(user_id)
+        )
+    elif file_bytes is not None:
+        gridfs_id = fs.put(
+            file_bytes,
+            filename=filename,
+            content_type=mime_type,
+            user_id=str(user_id)
+        )
+    elif file_path:
+        try:
             full_path = file_path
             if not os.path.isabs(full_path):
                 upload_dir = os.path.join(os.path.dirname(__file__), 'uploads')
                 full_path = os.path.join(upload_dir, file_path)
             if os.path.exists(full_path):
                 with open(full_path, 'rb') as f_in:
-                    data = f_in.read()
-                gridfs_id = fs.put(
-                    data,
-                    filename=filename,
-                    content_type=mime_type,
-                    user_id=str(user_id)
-                )
-    except Exception as e:
-        print(f" [!] Notice during MongoDB GridFS binary upload: {e}")
+                    gridfs_id = fs.put(
+                        f_in,
+                        filename=filename,
+                        content_type=mime_type,
+                        user_id=str(user_id)
+                    )
+        except Exception as e:
+            print(f" [!] Notice during MongoDB GridFS binary upload: {e}")
 
     file_doc = {
         'user_id': str(user_id),

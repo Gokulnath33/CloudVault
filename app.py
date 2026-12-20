@@ -412,176 +412,192 @@ def dashboard():
 @app.route('/upload', methods=['POST'])
 @login_required
 def upload_file():
-    """Handle multi-file or single-file uploads for the authenticated user."""
-    user_id = session['user_id']
-    user = database.get_user_by_id(user_id)
-    stats = database.get_user_storage_stats(user_id, user_quota=user.get('storage_quota') if user else None)
+    """Handle multi-file, single-file, or folder uploads (streaming straight to GridFS)."""
+    is_ajax = (request.headers.get('X-Requested-With') == 'XMLHttpRequest')
+    try:
+        user_id = session['user_id']
+        user = database.get_user_by_id(user_id)
+        stats = database.get_user_storage_stats(user_id, user_quota=user.get('storage_quota') if user else None)
 
-    if 'files' not in request.files and 'file' not in request.files:
-        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
-            return jsonify({'success': False, 'message': 'No files detected in upload request.'}), 400
-        flash("No file selected.", "danger")
-        return redirect(url_for('dashboard'))
+        if 'files' not in request.files and 'file' not in request.files:
+            if is_ajax:
+                return jsonify({'success': False, 'message': 'No files detected in upload request.'}), 400
+            flash("No file selected.", "danger")
+            return redirect(url_for('dashboard'))
 
-    # Collect uploaded file items
-    files_to_upload = request.files.getlist('files')
-    if not files_to_upload or files_to_upload[0].filename == '':
-        single = request.files.get('file')
-        if single and single.filename != '':
-            files_to_upload = [single]
+        # Collect uploaded file items
+        files_to_upload = request.files.getlist('files')
+        if not files_to_upload or files_to_upload[0].filename == '':
+            single = request.files.get('file')
+            if single and single.filename != '':
+                files_to_upload = [single]
 
-    if not files_to_upload or files_to_upload[0].filename == '':
-        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
-            return jsonify({'success': False, 'message': 'Please select at least one file to upload.'}), 400
-        flash("Please select at least one file to upload.", "warning")
-        return redirect(url_for('dashboard'))
+        if not files_to_upload or files_to_upload[0].filename == '':
+            if is_ajax:
+                return jsonify({'success': False, 'message': 'Please select at least one file to upload.'}), 400
+            flash("Please select at least one file to upload.", "warning")
+            return redirect(url_for('dashboard'))
 
-    uploaded_count = 0
-    errors = []
-    user_dir = os.path.join(app.config['UPLOAD_FOLDER'], f"user_{user_id}")
-    os.makedirs(user_dir, exist_ok=True)
+        uploaded_count = 0
+        errors = []
+        user_dir = os.path.join(app.config['UPLOAD_FOLDER'], f"user_{user_id}")
+        os.makedirs(user_dir, exist_ok=True)
 
-    folder_id = request.form.get('folder_id') or None
-    is_common_disk = (request.form.get('is_common_disk') in ['1', 'true', 'True'])
-    current_used = stats['used_bytes']
-    quota = stats['storage_quota']
+        folder_id = request.form.get('folder_id') or None
+        is_common_disk = (request.form.get('is_common_disk') in ['1', 'true', 'True'])
+        current_used = stats['used_bytes']
+        quota = stats['storage_quota']
 
-    # Optional custom filenames specified by the user
-    custom_names = request.form.getlist('custom_filenames')
-    if not custom_names:
-        single_custom = request.form.get('custom_filename')
-        if single_custom:
-            custom_names = [single_custom]
+        # Optional custom filenames specified by the user
+        custom_names = request.form.getlist('custom_filenames')
+        if not custom_names:
+            single_custom = request.form.get('custom_filename')
+            if single_custom:
+                custom_names = [single_custom]
 
-    # Optional relative paths for folder uploads (e.g. "MyFolder/sub/file.pdf")
-    relative_paths = request.form.getlist('relative_paths')
-    folder_cache = {}
-    created_folders_count = 0
-    top_uploaded_folder_id = None
+        # Optional relative paths for folder uploads (e.g. "MyFolder/sub/file.pdf")
+        relative_paths = request.form.getlist('relative_paths')
+        folder_cache = {}
+        created_folders_count = 0
+        top_uploaded_folder_id = None
 
-    for idx, file_obj in enumerate(files_to_upload):
-        if not file_obj or file_obj.filename == '':
-            continue
+        for idx, file_obj in enumerate(files_to_upload):
+            if not file_obj or file_obj.filename == '':
+                continue
 
-        rel_path = relative_paths[idx].strip() if idx < len(relative_paths) else ''
-        rel_path_norm = rel_path.replace('\\', '/').lstrip('/')
-        orig_filename = os.path.basename(rel_path_norm) if rel_path_norm else os.path.basename(file_obj.filename.replace('\\', '/'))
-        if not orig_filename:
-            orig_filename = file_obj.filename
-        _, orig_ext = os.path.splitext(orig_filename)
+            rel_path = relative_paths[idx].strip() if idx < len(relative_paths) else ''
+            rel_path_norm = rel_path.replace('\\', '/').lstrip('/')
+            orig_filename = os.path.basename(rel_path_norm) if rel_path_norm else os.path.basename(file_obj.filename.replace('\\', '/'))
+            if not orig_filename:
+                orig_filename = file_obj.filename
+            _, orig_ext = os.path.splitext(orig_filename)
 
-        # Resolve target folder for nested folder uploads (My Vault only; Common Disk stays flat)
-        target_folder_id = folder_id
-        if rel_path_norm and '/' in rel_path_norm and not is_common_disk:
-            rel_dir = os.path.dirname(rel_path_norm)
+            # Resolve target folder for nested folder uploads (My Vault only; Common Disk stays flat)
+            target_folder_id = folder_id
+            if rel_path_norm and '/' in rel_path_norm and not is_common_disk:
+                rel_dir = os.path.dirname(rel_path_norm)
+                try:
+                    resolved_fid, newly_created, top_fid = database.get_or_create_folder_path(
+                        user_id=user_id,
+                        rel_dir_path=rel_dir,
+                        root_parent_id=folder_id,
+                        color='amber',
+                        folder_cache=folder_cache,
+                    )
+                    target_folder_id = resolved_fid
+                    created_folders_count += newly_created
+                    if top_uploaded_folder_id is None and top_fid:
+                        top_uploaded_folder_id = top_fid
+                except Exception as e:
+                    errors.append(f"Failed to create folder path '{rel_dir}': {str(e)}")
+                    continue
+
+            # Apply user-specified custom name if provided
+            if idx < len(custom_names) and custom_names[idx].strip():
+                chosen_name = custom_names[idx].strip()
+                c_base, c_ext = os.path.splitext(chosen_name)
+                if not c_ext and orig_ext:
+                    chosen_name = f"{chosen_name}{orig_ext}"
+                raw_filename = chosen_name
+            else:
+                raw_filename = orig_filename
+
+            safe_name = secure_filename(raw_filename)
+            if not safe_name:
+                safe_name = f"unnamed_{uuid.uuid4().hex[:8]}"
+                if orig_ext and not safe_name.endswith(orig_ext):
+                    safe_name = f"{safe_name}{orig_ext}"
+
+            # Categorize
+            category, ext = detect_file_category(raw_filename)
+
+            # Guess MIME type
+            mime_type, _ = mimetypes.guess_type(raw_filename)
+            if not mime_type:
+                mime_type = 'application/octet-stream'
+
+            # Generate unique storage filename
+            unique_prefix = uuid.uuid4().hex[:12]
+            stored_filename = f"{unique_prefix}_{safe_name}"
+
+            # Stream file directly to MongoDB GridFS cluster (minimal RAM usage)
             try:
-                resolved_fid, newly_created, top_fid = database.get_or_create_folder_path(
+                file_stream = file_obj.stream
+                try:
+                    file_stream.seek(0, os.SEEK_END)
+                    file_size = file_stream.tell()
+                    file_stream.seek(0)
+                except Exception:
+                    file_bytes = file_obj.read()
+                    file_size = len(file_bytes)
+                    file_stream = io.BytesIO(file_bytes)
+
+                # Quota check
+                if current_used + file_size > quota:
+                    errors.append(f"Storage quota exceeded for '{raw_filename}'.")
+                    continue
+
+                current_used += file_size
+
+                # Record and stream binary directly into MongoDB Atlas Cluster GridFS
+                database.add_file(
                     user_id=user_id,
-                    rel_dir_path=rel_dir,
-                    root_parent_id=folder_id,
-                    color='amber',
-                    folder_cache=folder_cache,
+                    filename=raw_filename,
+                    stored_filename=stored_filename,
+                    file_path=None,  # 100% Cloud-native storage in MongoDB GridFS, zero local disk dependency
+                    file_size=file_size,
+                    file_ext=ext,
+                    mime_type=mime_type,
+                    category=category,
+                    file_stream=file_stream,
+                    folder_id=target_folder_id,
+                    is_common_disk=is_common_disk
                 )
-                target_folder_id = resolved_fid
-                created_folders_count += newly_created
-                if top_uploaded_folder_id is None and top_fid:
-                    top_uploaded_folder_id = top_fid
+
+                action_type = 'COMMON_DISK_UPLOAD' if is_common_disk else 'FILE_UPLOAD'
+                target_desc = 'Common Disk' if is_common_disk else 'MongoDB Vault'
+                database.log_action(user_id, action_type, f"Uploaded '{raw_filename}' ({format_bytes(file_size)}) to {target_desc}", request.remote_addr, username=session.get('username'))
+                uploaded_count += 1
+
             except Exception as e:
-                errors.append(f"Failed to create folder path '{rel_dir}': {str(e)}")
-                continue
+                errors.append(f"Failed to save '{raw_filename}': {str(e)}")
 
-        # Apply user-specified custom name if provided
-        if idx < len(custom_names) and custom_names[idx].strip():
-            chosen_name = custom_names[idx].strip()
-            c_base, c_ext = os.path.splitext(chosen_name)
-            if not c_ext and orig_ext:
-                chosen_name = f"{chosen_name}{orig_ext}"
-            raw_filename = chosen_name
-        else:
-            raw_filename = orig_filename
+        if is_ajax:
+            if uploaded_count > 0:
+                if created_folders_count > 0:
+                    msg = f"Uploaded {uploaded_count} file(s) across {created_folders_count} new folder(s) to MongoDB Vault."
+                else:
+                    msg = f"Uploaded {uploaded_count} file(s) successfully to {'Common Disk' if is_common_disk else 'MongoDB Vault'}."
+            else:
+                msg = errors[0] if errors else "Upload failed."
+            return jsonify({
+                'success': uploaded_count > 0,
+                'uploaded_count': uploaded_count,
+                'created_folders_count': created_folders_count,
+                'top_folder_id': top_uploaded_folder_id,
+                'errors': errors,
+                'message': msg
+            })
 
-        safe_name = secure_filename(raw_filename)
-        if not safe_name:
-            safe_name = f"unnamed_{uuid.uuid4().hex[:8]}"
-            if orig_ext and not safe_name.endswith(orig_ext):
-                safe_name = f"{safe_name}{orig_ext}"
-
-        # Categorize
-        category, ext = detect_file_category(raw_filename)
-
-        # Guess MIME type
-        mime_type, _ = mimetypes.guess_type(raw_filename)
-        if not mime_type:
-            mime_type = 'application/octet-stream'
-
-        # Generate unique storage filename
-        unique_prefix = uuid.uuid4().hex[:12]
-        stored_filename = f"{unique_prefix}_{safe_name}"
-
-        # Save file directly to MongoDB GridFS cluster
-        try:
-            file_bytes = file_obj.read()
-            file_size = len(file_bytes)
-
-            # Quota check
-            if current_used + file_size > quota:
-                errors.append(f"Storage quota exceeded for '{raw_filename}'.")
-                continue
-
-            current_used += file_size
-
-            # Record and stream binary directly into MongoDB Atlas Cluster GridFS
-            file_id = database.add_file(
-                user_id=user_id,
-                filename=raw_filename,
-                stored_filename=stored_filename,
-                file_path=None,  # 100% Cloud-native storage in MongoDB GridFS, zero local disk dependency
-                file_size=file_size,
-                file_ext=ext,
-                mime_type=mime_type,
-                category=category,
-                file_bytes=file_bytes,
-                folder_id=target_folder_id,
-                is_common_disk=is_common_disk
-            )
-
-            action_type = 'COMMON_DISK_UPLOAD' if is_common_disk else 'FILE_UPLOAD'
-            target_desc = 'Common Disk' if is_common_disk else 'MongoDB Vault'
-            database.log_action(user_id, action_type, f"Uploaded '{raw_filename}' ({format_bytes(file_size)}) to {target_desc}", request.remote_addr, username=session.get('username'))
-            uploaded_count += 1
-
-        except Exception as e:
-            errors.append(f"Failed to save '{raw_filename}': {str(e)}")
-
-    if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
         if uploaded_count > 0:
             if created_folders_count > 0:
-                msg = f"Uploaded {uploaded_count} file(s) across {created_folders_count} new folder(s) to MongoDB Vault."
+                flash(f"Successfully uploaded {uploaded_count} file(s) and created {created_folders_count} folder(s) in MongoDB vault!", "success")
             else:
-                msg = f"Uploaded {uploaded_count} file(s) successfully to {'Common Disk' if is_common_disk else 'MongoDB Vault'}."
-        else:
-            msg = errors[0] if errors else "Upload failed."
-        return jsonify({
-            'success': uploaded_count > 0,
-            'uploaded_count': uploaded_count,
-            'created_folders_count': created_folders_count,
-            'top_folder_id': top_uploaded_folder_id,
-            'errors': errors,
-            'message': msg
-        })
+                flash(f"Successfully uploaded {uploaded_count} file(s) to {'Common Disk (Shared)' if is_common_disk else 'MongoDB vault'}!", "success")
+        if errors:
+            for err in errors:
+                flash(err, "warning")
 
-    if uploaded_count > 0:
-        if created_folders_count > 0:
-            flash(f"Successfully uploaded {uploaded_count} file(s) and created {created_folders_count} folder(s) in MongoDB vault!", "success")
-        else:
-            flash(f"Successfully uploaded {uploaded_count} file(s) to {'Common Disk (Shared)' if is_common_disk else 'MongoDB vault'}!", "success")
-    if errors:
-        for err in errors:
-            flash(err, "warning")
-
-    if is_common_disk:
-        return redirect(url_for('dashboard', view='common'))
-    return redirect(url_for('dashboard', folder_id=folder_id) if folder_id else url_for('dashboard'))
+        if is_common_disk:
+            return redirect(url_for('dashboard', view='common'))
+        return redirect(url_for('dashboard', folder_id=folder_id) if folder_id else url_for('dashboard'))
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        if is_ajax:
+            return jsonify({'success': False, 'message': f"Upload server error: {str(e)}"}), 500
+        flash(f"Upload failed: {str(e)}", "danger")
+        return redirect(url_for('dashboard'))
 
 # ----------------- Native Folder & Office Document Creation Routes -----------------
 
@@ -1626,7 +1642,10 @@ def error_403(e):
 
 @app.errorhandler(413)
 def error_413(e):
-    return render_template('error.html', code=413, message="Uploaded file exceeds the maximum permissible limit (500 MB)."), 413
+    msg = "Uploaded file exceeds the maximum permissible limit (500 MB)."
+    if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+        return jsonify({'success': False, 'message': msg}), 413
+    return render_template('error.html', code=413, message=msg), 413
 
 @app.route('/favicon.ico')
 def favicon():
@@ -1634,7 +1653,10 @@ def favicon():
 
 @app.errorhandler(500)
 def error_500(e):
-    return render_template('error.html', code=500, message="An internal server error occurred."), 500
+    msg = "An internal server error occurred."
+    if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+        return jsonify({'success': False, 'message': msg}), 500
+    return render_template('error.html', code=500, message=msg), 500
 
 # ----------------- Production & Application Entrypoint -----------------
 
