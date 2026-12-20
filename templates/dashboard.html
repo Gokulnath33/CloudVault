@@ -199,6 +199,10 @@
                         <i data-lucide="folder-plus" class="w-4 h-4 text-amber-400"></i>
                         <span>Folder</span>
                     </button>
+                    <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); triggerFolderUpload()">
+                        <i data-lucide="folder-up" class="w-4 h-4 text-brand-400"></i>
+                        <span>Upload Folder</span>
+                    </button>
                     <div class="cv-dropdown-sep"></div>
                     <button type="button" class="cv-dropdown-item" onclick="closeAllExplorerMenus(); openModal('newWordModal')">
                         <i data-lucide="file-text" class="w-4 h-4 text-blue-400"></i>
@@ -219,10 +223,14 @@
                 </div>
             </div>
 
-            <!-- Upload -->
-            <button type="button" onclick="document.getElementById('fileInput').click()" class="cv-cmd-btn primary" title="Upload Files">
+            <!-- Upload Files & Folder -->
+            <button type="button" onclick="triggerFileUpload()" class="cv-cmd-btn primary" title="Upload Files">
                 <i data-lucide="upload" class="w-3.5 h-3.5"></i>
                 <span>Upload</span>
+            </button>
+            <button type="button" onclick="triggerFolderUpload()" class="cv-cmd-btn" title="Upload Folder from Computer (preserves subfolders)">
+                <i data-lucide="folder-up" class="w-3.5 h-3.5 text-amber-400"></i>
+                <span>Upload Folder</span>
             </button>
 
             <span class="cv-cmd-sep"></span>
@@ -799,29 +807,39 @@
             </div>
             {% endif %}
 
-            <!-- Compact Horizontal Drag & Drop Upload Strip (hidden on clean This PC & Share views) -->
-            {% if not is_thispc and not is_share_view %}
+            <!-- Hidden Upload Form & Progress (inputs available on all views so command bar Upload/Folder always work) -->
             <div>
                 <form id="uploadForm" action="{{ url_for('upload_file') }}" method="POST" enctype="multipart/form-data">
                     <input type="hidden" name="folder_id" value="{{ current_folder_id or '' }}">
                     <input type="hidden" name="is_common_disk" value="{{ '1' if current_view == 'common' else '' }}">
+                    <input type="file" id="fileInput" name="files" multiple class="hidden">
+                    <input type="file" id="folderInput" name="folder_files" webkitdirectory directory multiple class="hidden">
+
+                    {% if not is_thispc and not is_share_view %}
                     <div id="dropZone" class="cv-dropzone-bar">
-                        <input type="file" id="fileInput" name="files" multiple class="hidden">
                         <div class="cv-dropzone-left">
                             <div class="cv-dropzone-icon">
                                 <i data-lucide="upload-cloud" class="w-5 h-5"></i>
                             </div>
                             <div>
                                 <div class="text-xs font-semibold text-white">
-                                    Drop files here or click to upload into <span class="text-brand-400">{{ 'Common Disk' if current_view == 'common' else (current_folder['name'] if current_folder else 'My Vault') }}</span>
+                                    Drop files or folders here to upload into <span class="text-brand-400">{{ 'Common Disk' if current_view == 'common' else (current_folder['name'] if current_folder else 'My Vault') }}</span>
                                 </div>
                                 <div class="text-[11px] text-slate-400 mt-0.5">
-                                    Images, Word, Excel, PowerPoint, PDFs, Code, Media &amp; Archives
+                                    Images, Word, Excel, PowerPoint, PDFs, Code, Media &amp; Archives &bull; Subfolders preserved
                                 </div>
                             </div>
                         </div>
-                        <span class="cv-btn-secondary">Browse Files</span>
+                        <div class="flex items-center gap-2 flex-shrink-0">
+                            <button type="button" onclick="event.stopPropagation(); triggerFileUpload();" class="cv-btn-secondary flex items-center gap-1.5">
+                                <i data-lucide="file-up" class="w-3.5 h-3.5"></i> Browse Files
+                            </button>
+                            <button type="button" onclick="event.stopPropagation(); triggerFolderUpload();" class="cv-btn-secondary flex items-center gap-1.5" style="border-color: rgba(245, 158, 11, 0.35); color: #fcd34d;">
+                                <i data-lucide="folder-up" class="w-3.5 h-3.5"></i> Browse Folder
+                            </button>
+                        </div>
                     </div>
+                    {% endif %}
 
                     <!-- Upload Progress Bar (hidden by default) -->
                     <div id="uploadProgressContainer" class="hidden mt-3 p-3.5 rounded-xl bg-slate-900 border border-slate-800">
@@ -837,7 +855,6 @@
                     </div>
                 </form>
             </div>
-            {% endif %}
 
     <!-- Files Container (hidden on clean This PC & Share views) -->
     {% if not is_thispc and not is_share_view %}
@@ -1790,32 +1807,57 @@
         switchView('list');
     }
 
-    // Drag and Drop & AJAX Upload Handler
+    // Drag and Drop & AJAX Upload Handler (supports Files and Folders with subfolders)
     const dropZone = document.getElementById('dropZone');
     const fileInput = document.getElementById('fileInput');
+    const folderInput = document.getElementById('folderInput');
     const uploadForm = document.getElementById('uploadForm');
     const progressContainer = document.getElementById('uploadProgressContainer');
     const progressBar = document.getElementById('uploadProgressBar');
     const percentText = document.getElementById('uploadPercentText');
     const statusText = document.getElementById('uploadStatusText');
 
-    dropZone.addEventListener('click', () => fileInput.click());
+    function triggerFileUpload() {
+        if (fileInput) fileInput.click();
+    }
 
-    ['dragenter', 'dragover'].forEach(eventName => {
-        dropZone.addEventListener(eventName, (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            dropZone.classList.add('border-brand-500', 'bg-brand-500/10');
-        });
-    });
+    function triggerFolderUpload() {
+        if (folderInput) folderInput.click();
+    }
 
-    ['dragleave', 'drop'].forEach(eventName => {
-        dropZone.addEventListener(eventName, (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            dropZone.classList.remove('border-brand-500', 'bg-brand-500/10');
+    function resetUploadInputs() {
+        if (fileInput) fileInput.value = '';
+        if (folderInput) folderInput.value = '';
+    }
+
+    function escapeHtmlJs(str) {
+        return String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    if (dropZone) {
+        dropZone.addEventListener('click', () => triggerFileUpload());
+
+        ['dragenter', 'dragover'].forEach(eventName => {
+            dropZone.addEventListener(eventName, (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dropZone.classList.add('border-brand-500', 'bg-brand-500/10');
+            });
         });
-    });
+
+        ['dragleave', 'drop'].forEach(eventName => {
+            dropZone.addEventListener(eventName, (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dropZone.classList.remove('border-brand-500', 'bg-brand-500/10');
+            });
+        });
+    }
 
     // Category and icon detection for upload modal preview
     function detectCategoryJs(name) {
@@ -1856,10 +1898,16 @@
     }
 
     let stagedUploadFiles = [];
+    let stagedUploadMode = 'files'; // 'files' or 'folder'
+    let stagedFolderEntries = [];   // [{ file, relPath }]
+    let stagedOriginalRootFolder = '';
 
     // Prompt user for file name(s) before saving
     function promptFileNameAndUpload(fileList) {
         if (!fileList || fileList.length === 0) return;
+        stagedUploadMode = 'files';
+        stagedFolderEntries = [];
+        stagedOriginalRootFolder = '';
         stagedUploadFiles = Array.from(fileList);
 
         const container = document.getElementById('uploadFilesListContainer');
@@ -1877,6 +1925,7 @@
             const sizeFormatted = formatBytesJs(file.size);
             const lastDot = file.name.lastIndexOf('.');
             const ext = lastDot > 0 ? file.name.substring(lastDot) : '';
+            const safeName = escapeHtmlJs(file.name);
 
             html += `
                 <div class="p-3.5 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-2.5">
@@ -1885,7 +1934,7 @@
                             <div class="w-7 h-7 rounded-lg ${catInfo.color} flex items-center justify-center">
                                 <i data-lucide="${catInfo.icon}" class="w-4 h-4"></i>
                             </div>
-                            <span class="text-slate-400 font-mono text-[11px] truncate max-w-[220px]" title="${file.name}">Original: ${file.name}</span>
+                            <span class="text-slate-400 font-mono text-[11px] truncate max-w-[220px]" title="${safeName}">Original: ${safeName}</span>
                         </div>
                         <span class="font-mono text-[10px] text-slate-400 bg-slate-800/80 px-2 py-0.5 rounded border border-slate-700/60">${sizeFormatted}</span>
                     </div>
@@ -1894,11 +1943,11 @@
                             Save File Name:
                         </label>
                         <div class="relative flex items-center">
-                            <input type="text" id="customFileNameInput_${index}" value="${file.name}"
+                            <input type="text" id="customFileNameInput_${index}" value="${safeName}"
                                    class="custom-filename-input w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-medium focus:border-brand-500 focus:outline-none pr-14"
                                    placeholder="Enter name to save this file as..."
                                    onkeydown="if(event.key === 'Enter') confirmSaveUpload();">
-                            <span class="absolute right-3 text-[10px] font-mono text-slate-400 pointer-events-none">${ext.toUpperCase()}</span>
+                            <span class="absolute right-3 text-[10px] font-mono text-slate-400 pointer-events-none">${escapeHtmlJs(ext.toUpperCase())}</span>
                         </div>
                     </div>
                 </div>
@@ -1925,13 +1974,148 @@
         }, 120);
     }
 
+    // Prompt user with a compact summary before uploading a folder (with nested subfolders)
+    function promptFolderUpload(entries) {
+        if (!entries || entries.length === 0) return;
+        stagedUploadMode = 'folder';
+        stagedFolderEntries = entries;
+        stagedUploadFiles = entries.map(item => item.file);
+
+        let totalBytes = 0;
+        const folderDirs = new Set();
+        const rootNames = new Set();
+
+        entries.forEach(({ file, relPath }) => {
+            totalBytes += (file.size || 0);
+            const norm = (relPath || file.name).replace(/\\/g, '/').replace(/^\/+/, '');
+            const parts = norm.split('/').filter(Boolean);
+            if (parts.length > 1) {
+                rootNames.add(parts[0]);
+                let acc = '';
+                for (let i = 0; i < parts.length - 1; i++) {
+                    acc = acc ? `${acc}/${parts[i]}` : parts[i];
+                    folderDirs.add(acc);
+                }
+            }
+        });
+
+        const singleRoot = rootNames.size === 1 ? Array.from(rootNames)[0] : '';
+        stagedOriginalRootFolder = singleRoot;
+
+        const container = document.getElementById('uploadFilesListContainer');
+        const modalTitle = document.getElementById('uploadModalTitle');
+        const countBadge = document.getElementById('uploadModalFileCount');
+        const saveBtn = document.getElementById('confirmSaveUploadBtn');
+
+        modalTitle.innerText = singleRoot ? `Upload Folder "${singleRoot}"` : 'Upload Folder Contents';
+        countBadge.innerText = `${entries.length} file${entries.length > 1 ? 's' : ''} • ${folderDirs.size} folder${folderDirs.size !== 1 ? 's' : ''}`;
+        saveBtn.innerHTML = `<i data-lucide="folder-up" class="w-4 h-4"></i> Save Folder to Vault`;
+
+        const previewLimit = 40;
+        const previewRows = entries.slice(0, previewLimit).map(({ file, relPath }) => {
+            const catInfo = detectCategoryJs(file.name);
+            const safePath = escapeHtmlJs(relPath || file.name);
+            return `
+                <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/60 border border-slate-800/70 text-[11px]">
+                    <span class="flex items-center gap-2 min-w-0 text-slate-200 font-mono">
+                        <i data-lucide="${catInfo.icon}" class="w-3.5 h-3.5 flex-shrink-0 text-slate-400"></i>
+                        <span class="truncate" title="${safePath}">${safePath}</span>
+                    </span>
+                    <span class="text-[10px] text-slate-500 font-mono flex-shrink-0">${formatBytesJs(file.size)}</span>
+                </div>
+            `;
+        }).join('');
+        const extraCount = entries.length - previewLimit;
+
+        const isCommon = "{{ '1' if current_view == 'common' else '' }}" === '1';
+        const commonNotice = isCommon
+            ? `<div class="px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-300 flex items-start gap-2">
+                   <i data-lucide="info" class="w-3.5 h-3.5 flex-shrink-0 mt-0.5"></i>
+                   <span>Common Disk stores files flat. Switch to <strong>My Vault (P:)</strong> if you want to keep subfolders intact.</span>
+               </div>`
+            : '';
+
+        const rootInputBlock = (singleRoot && !isCommon)
+            ? `<div class="p-3.5 rounded-2xl bg-slate-900/80 border border-slate-800 space-y-2">
+                   <label class="block text-[11px] font-semibold text-slate-300 uppercase tracking-wider">Folder Name in CloudVault</label>
+                   <div class="relative flex items-center">
+                       <i data-lucide="folder" class="w-4 h-4 text-amber-400 absolute left-3"></i>
+                       <input type="text" id="customRootFolderName" value="${escapeHtmlJs(singleRoot)}"
+                              class="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-semibold focus:border-brand-500 focus:outline-none"
+                              placeholder="Enter folder name..."
+                              onkeydown="if(event.key === 'Enter') confirmSaveUpload();">
+                   </div>
+               </div>`
+            : '';
+
+        container.innerHTML = `
+            ${commonNotice}
+            ${rootInputBlock}
+            <div class="grid grid-cols-3 gap-2 text-center">
+                <div class="p-2.5 rounded-xl bg-slate-900/70 border border-slate-800">
+                    <div class="text-sm font-bold text-white">${folderDirs.size}</div>
+                    <div class="text-[10px] text-slate-400 uppercase tracking-wider">Folders</div>
+                </div>
+                <div class="p-2.5 rounded-xl bg-slate-900/70 border border-slate-800">
+                    <div class="text-sm font-bold text-white">${entries.length}</div>
+                    <div class="text-[10px] text-slate-400 uppercase tracking-wider">Files</div>
+                </div>
+                <div class="p-2.5 rounded-xl bg-slate-900/70 border border-slate-800">
+                    <div class="text-sm font-bold text-brand-300">${formatBytesJs(totalBytes)}</div>
+                    <div class="text-[10px] text-slate-400 uppercase tracking-wider">Total Size</div>
+                </div>
+            </div>
+            <div class="space-y-1.5">
+                <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400 px-1">Included Contents</div>
+                <div class="space-y-1">${previewRows}</div>
+                ${extraCount > 0 ? `<div class="text-[11px] text-slate-400 text-center py-1 font-mono">+ ${extraCount} more file${extraCount > 1 ? 's' : ''}</div>` : ''}
+            </div>
+        `;
+
+        const uploadModal = document.getElementById('uploadNameModal');
+        uploadModal.classList.remove('hidden');
+        lucide.createIcons({ root: uploadModal });
+
+        setTimeout(() => {
+            const rootInput = document.getElementById('customRootFolderName');
+            if (rootInput) {
+                rootInput.focus();
+                rootInput.select();
+            }
+        }, 120);
+    }
+
     function cancelUploadModal() {
         document.getElementById('uploadNameModal').classList.add('hidden');
-        document.getElementById('fileInput').value = '';
+        resetUploadInputs();
         stagedUploadFiles = [];
+        stagedFolderEntries = [];
+        stagedOriginalRootFolder = '';
+        stagedUploadMode = 'files';
     }
 
     function confirmSaveUpload() {
+        if (stagedUploadMode === 'folder') {
+            if (!stagedFolderEntries || stagedFolderEntries.length === 0) return;
+            const rootInput = document.getElementById('customRootFolderName');
+            const newRoot = rootInput ? rootInput.value.trim().replace(/[\\/]/g, '_') : '';
+
+            const files = [];
+            const relativePaths = [];
+            stagedFolderEntries.forEach(({ file, relPath }) => {
+                let norm = (relPath || file.name).replace(/\\/g, '/').replace(/^\/+/, '');
+                if (newRoot && stagedOriginalRootFolder && norm.startsWith(stagedOriginalRootFolder + '/')) {
+                    norm = newRoot + norm.substring(stagedOriginalRootFolder.length);
+                }
+                files.push(file);
+                relativePaths.push(norm);
+            });
+
+            document.getElementById('uploadNameModal').classList.add('hidden');
+            executeUploadWithCustomNames(files, null, relativePaths);
+            return;
+        }
+
         if (!stagedUploadFiles || stagedUploadFiles.length === 0) return;
 
         const customNames = [];
@@ -1943,29 +2127,103 @@
         }
 
         document.getElementById('uploadNameModal').classList.add('hidden');
-        executeUploadWithCustomNames(stagedUploadFiles, customNames);
+        executeUploadWithCustomNames(stagedUploadFiles, customNames, null);
     }
 
-    dropZone.addEventListener('drop', (e) => {
-        const dt = e.dataTransfer;
-        const files = dt.files;
-        if (files && files.length > 0) {
-            promptFileNameAndUpload(files);
-        }
-    });
+    // Recursively read files and folders dropped onto the dropzone
+    function readEntryRecursive(entry, prefix = '') {
+        return new Promise((resolve) => {
+            if (!entry) return resolve([]);
+            if (entry.isFile) {
+                entry.file(
+                    (file) => resolve([{ file, relPath: prefix + file.name }]),
+                    () => resolve([])
+                );
+            } else if (entry.isDirectory) {
+                const reader = entry.createReader();
+                const allEntries = [];
+                const readBatch = () => {
+                    reader.readEntries(
+                        (batch) => {
+                            if (!batch || batch.length === 0) {
+                                Promise.all(allEntries.map(child => readEntryRecursive(child, prefix + entry.name + '/')))
+                                    .then(nested => resolve(nested.flat()));
+                            } else {
+                                allEntries.push(...batch);
+                                readBatch();
+                            }
+                        },
+                        () => resolve([])
+                    );
+                };
+                readBatch();
+            } else {
+                resolve([]);
+            }
+        });
+    }
 
-    fileInput.addEventListener('change', () => {
-        if (fileInput.files && fileInput.files.length > 0) {
-            promptFileNameAndUpload(fileInput.files);
-        }
-    });
+    if (dropZone) {
+        dropZone.addEventListener('drop', async (e) => {
+            const dt = e.dataTransfer;
+            if (!dt) return;
 
-    function executeUploadWithCustomNames(fileList, customNames) {
+            if (dt.items && dt.items.length > 0 && typeof dt.items[0].webkitGetAsEntry === 'function') {
+                const entries = [];
+                let hasDirectory = false;
+                for (let i = 0; i < dt.items.length; i++) {
+                    const entry = dt.items[i].webkitGetAsEntry();
+                    if (entry) {
+                        if (entry.isDirectory) hasDirectory = true;
+                        entries.push(entry);
+                    }
+                }
+                if (hasDirectory) {
+                    const nested = await Promise.all(entries.map(ent => readEntryRecursive(ent, '')));
+                    const flat = nested.flat();
+                    if (flat.length > 0) {
+                        promptFolderUpload(flat);
+                    }
+                    return;
+                }
+            }
+
+            const files = dt.files;
+            if (files && files.length > 0) {
+                promptFileNameAndUpload(files);
+            }
+        });
+    }
+
+    if (fileInput) {
+        fileInput.addEventListener('change', () => {
+            if (fileInput.files && fileInput.files.length > 0) {
+                promptFileNameAndUpload(fileInput.files);
+            }
+        });
+    }
+
+    if (folderInput) {
+        folderInput.addEventListener('change', () => {
+            if (folderInput.files && folderInput.files.length > 0) {
+                const entries = Array.from(folderInput.files).map(file => ({
+                    file,
+                    relPath: file.webkitRelativePath || file.name
+                }));
+                promptFolderUpload(entries);
+            }
+        });
+    }
+
+    function executeUploadWithCustomNames(fileList, customNames, relativePaths) {
         const formData = new FormData();
         for (let i = 0; i < fileList.length; i++) {
             formData.append('files', fileList[i]);
             if (customNames && customNames[i]) {
                 formData.append('custom_filenames', customNames[i]);
+            }
+            if (relativePaths && relativePaths[i]) {
+                formData.append('relative_paths', relativePaths[i]);
             }
         }
         const folderId = "{{ current_folder_id or '' }}";
@@ -1977,12 +2235,13 @@
             formData.append('is_common_disk', isCommon);
         }
 
+        const isFolderBatch = Array.isArray(relativePaths) && relativePaths.length > 0;
         progressContainer.classList.remove('hidden');
         progressBar.style.width = '0%';
         progressBar.classList.remove('bg-emerald-500', 'bg-rose-500');
         progressBar.classList.add('bg-brand-500');
         percentText.innerText = '0%';
-        statusText.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin text-brand-400"></i> Saving ${fileList.length} file(s) to MongoDB...`;
+        statusText.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin text-brand-400"></i> ${isFolderBatch ? `Uploading folder (${fileList.length} files)...` : `Saving ${fileList.length} file(s) to MongoDB...`}`;
         lucide.createIcons({ root: statusText });
 
         const xhr = new XMLHttpRequest();
@@ -2006,7 +2265,13 @@
                         progressBar.classList.remove('bg-brand-500');
                         progressBar.classList.add('bg-emerald-500');
                         lucide.createIcons({ root: statusText });
-                        setTimeout(() => window.location.reload(), 200);
+                        setTimeout(() => {
+                            if (res.top_folder_id && !folderId && !isCommon) {
+                                window.location.href = `/dashboard?folder_id=${encodeURIComponent(res.top_folder_id)}`;
+                            } else {
+                                window.location.reload();
+                            }
+                        }, 300);
                     } else {
                         statusText.innerHTML = `<i data-lucide="alert-triangle" class="w-4 h-4 text-rose-400"></i> ${res.message || 'Upload error'}`;
                         progressBar.classList.remove('bg-brand-500');
@@ -2022,15 +2287,21 @@
                 progressBar.classList.add('bg-rose-500');
                 lucide.createIcons({ root: statusText });
             }
-            document.getElementById('fileInput').value = '';
+            resetUploadInputs();
             stagedUploadFiles = [];
+            stagedFolderEntries = [];
+            stagedOriginalRootFolder = '';
+            stagedUploadMode = 'files';
         };
 
         xhr.onerror = () => {
             statusText.innerHTML = `<i data-lucide="wifi-off" class="w-4 h-4 text-rose-400"></i> Network connection error during upload.`;
             lucide.createIcons({ root: statusText });
-            document.getElementById('fileInput').value = '';
+            resetUploadInputs();
             stagedUploadFiles = [];
+            stagedFolderEntries = [];
+            stagedOriginalRootFolder = '';
+            stagedUploadMode = 'files';
         };
 
         xhr.send(formData);

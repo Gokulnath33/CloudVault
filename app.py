@@ -453,12 +453,42 @@ def upload_file():
         if single_custom:
             custom_names = [single_custom]
 
+    # Optional relative paths for folder uploads (e.g. "MyFolder/sub/file.pdf")
+    relative_paths = request.form.getlist('relative_paths')
+    folder_cache = {}
+    created_folders_count = 0
+    top_uploaded_folder_id = None
+
     for idx, file_obj in enumerate(files_to_upload):
         if not file_obj or file_obj.filename == '':
             continue
 
-        orig_filename = file_obj.filename
+        rel_path = relative_paths[idx].strip() if idx < len(relative_paths) else ''
+        rel_path_norm = rel_path.replace('\\', '/').lstrip('/')
+        orig_filename = os.path.basename(rel_path_norm) if rel_path_norm else os.path.basename(file_obj.filename.replace('\\', '/'))
+        if not orig_filename:
+            orig_filename = file_obj.filename
         _, orig_ext = os.path.splitext(orig_filename)
+
+        # Resolve target folder for nested folder uploads (My Vault only; Common Disk stays flat)
+        target_folder_id = folder_id
+        if rel_path_norm and '/' in rel_path_norm and not is_common_disk:
+            rel_dir = os.path.dirname(rel_path_norm)
+            try:
+                resolved_fid, newly_created, top_fid = database.get_or_create_folder_path(
+                    user_id=user_id,
+                    rel_dir_path=rel_dir,
+                    root_parent_id=folder_id,
+                    color='amber',
+                    folder_cache=folder_cache,
+                )
+                target_folder_id = resolved_fid
+                created_folders_count += newly_created
+                if top_uploaded_folder_id is None and top_fid:
+                    top_uploaded_folder_id = top_fid
+            except Exception as e:
+                errors.append(f"Failed to create folder path '{rel_dir}': {str(e)}")
+                continue
 
         # Apply user-specified custom name if provided
         if idx < len(custom_names) and custom_names[idx].strip():
@@ -511,7 +541,7 @@ def upload_file():
                 mime_type=mime_type,
                 category=category,
                 file_bytes=file_bytes,
-                folder_id=folder_id,
+                folder_id=target_folder_id,
                 is_common_disk=is_common_disk
             )
 
@@ -524,15 +554,27 @@ def upload_file():
             errors.append(f"Failed to save '{raw_filename}': {str(e)}")
 
     if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+        if uploaded_count > 0:
+            if created_folders_count > 0:
+                msg = f"Uploaded {uploaded_count} file(s) across {created_folders_count} new folder(s) to MongoDB Vault."
+            else:
+                msg = f"Uploaded {uploaded_count} file(s) successfully to {'Common Disk' if is_common_disk else 'MongoDB Vault'}."
+        else:
+            msg = errors[0] if errors else "Upload failed."
         return jsonify({
             'success': uploaded_count > 0,
             'uploaded_count': uploaded_count,
+            'created_folders_count': created_folders_count,
+            'top_folder_id': top_uploaded_folder_id,
             'errors': errors,
-            'message': f"Uploaded {uploaded_count} file(s) successfully to {'Common Disk' if is_common_disk else 'MongoDB Vault'}." if uploaded_count > 0 else "Upload failed."
+            'message': msg
         })
 
     if uploaded_count > 0:
-        flash(f"Successfully uploaded {uploaded_count} file(s) to {'Common Disk (Shared)' if is_common_disk else 'MongoDB vault'}!", "success")
+        if created_folders_count > 0:
+            flash(f"Successfully uploaded {uploaded_count} file(s) and created {created_folders_count} folder(s) in MongoDB vault!", "success")
+        else:
+            flash(f"Successfully uploaded {uploaded_count} file(s) to {'Common Disk (Shared)' if is_common_disk else 'MongoDB vault'}!", "success")
     if errors:
         for err in errors:
             flash(err, "warning")

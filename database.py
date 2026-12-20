@@ -1178,17 +1178,68 @@ def decline_incoming_share(share_id, recipient_id):
 
 # --- Folder Operations ---
 
-def create_folder(user_id, folder_name, color='indigo'):
-    """Create a new folder for a user to organize files."""
+def create_folder(user_id, folder_name, color='indigo', parent_id=None):
+    """Create a new folder (or subfolder when parent_id is given) for a user."""
     db = get_db()
+    clean_parent = str(parent_id).strip() if parent_id else None
     folder_doc = {
         'user_id': str(user_id),
-        'name': folder_name.strip() or 'New Folder',
+        'name': (folder_name or '').strip() or 'New Folder',
         'color': color or 'indigo',
+        'parent_id': clean_parent,
         'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     }
     res = db.folders.insert_one(folder_doc)
     return str(res.inserted_id)
+
+def get_or_create_folder_path(user_id, rel_dir_path, root_parent_id=None, color='amber', folder_cache=None):
+    """Ensure every folder along rel_dir_path exists under root_parent_id and return (leaf_id, created_count, top_folder_id)."""
+    if folder_cache is None:
+        folder_cache = {}
+    uid = str(user_id)
+    normalized = (rel_dir_path or '').replace('\\', '/')
+    segments = []
+    for part in normalized.split('/'):
+        part = part.strip()
+        if not part or part in ('.', '..'):
+            continue
+        segments.append(part[:120])
+
+    if not segments:
+        return (str(root_parent_id) if root_parent_id else None), 0, None
+
+    db = get_db()
+    current_parent = str(root_parent_id).strip() if root_parent_id else None
+    created_count = 0
+    top_folder_id = None
+
+    for seg in segments:
+        cache_key = (uid, current_parent or '', seg.lower())
+        if cache_key in folder_cache:
+            current_parent = folder_cache[cache_key]
+            if top_folder_id is None:
+                top_folder_id = current_parent
+            continue
+
+        query = {'user_id': uid, 'name': seg}
+        if current_parent is None:
+            query['$or'] = [{'parent_id': None}, {'parent_id': {'$exists': False}}]
+        else:
+            query['parent_id'] = current_parent
+
+        existing = db.folders.find_one(query, {'_id': 1})
+        if existing:
+            next_id = str(existing['_id'])
+        else:
+            next_id = create_folder(uid, seg, color=color, parent_id=current_parent)
+            created_count += 1
+
+        folder_cache[cache_key] = next_id
+        if top_folder_id is None:
+            top_folder_id = next_id
+        current_parent = next_id
+
+    return current_parent, created_count, top_folder_id
 
 def get_user_folders(user_id):
     """Retrieve only top-level (main) folders owned by a user (excludes subfolders)."""
@@ -1240,12 +1291,29 @@ def get_folder_by_id(folder_id):
         return None
 
 def delete_folder(folder_id, user_id):
-    """Delete a folder and detach files inside it."""
+    """Delete a folder (and any nested subfolders) and detach files inside them to root vault."""
     db = get_db()
+    uid = str(user_id)
     try:
         oid = ObjectId(folder_id) if isinstance(folder_id, str) else folder_id
-        db.files.update_many({'folder_id': str(oid)}, {'$set': {'folder_id': None}})
-        res = db.folders.delete_one({'_id': oid, 'user_id': str(user_id)})
+        # Collect target folder and all descendant subfolders owned by this user
+        root_str = str(oid)
+        to_delete_ids = [oid]
+        to_delete_strs = [root_str]
+        frontier = [root_str]
+        while frontier:
+            children = list(db.folders.find({'user_id': uid, 'parent_id': {'$in': frontier}}, {'_id': 1}))
+            next_frontier = []
+            for ch in children:
+                ch_str = str(ch['_id'])
+                if ch_str not in to_delete_strs:
+                    to_delete_ids.append(ch['_id'])
+                    to_delete_strs.append(ch_str)
+                    next_frontier.append(ch_str)
+            frontier = next_frontier
+
+        db.files.update_many({'user_id': uid, 'folder_id': {'$in': to_delete_strs}}, {'$set': {'folder_id': None}})
+        res = db.folders.delete_many({'_id': {'$in': to_delete_ids}, 'user_id': uid})
         return res.deleted_count > 0
     except Exception:
         return False
