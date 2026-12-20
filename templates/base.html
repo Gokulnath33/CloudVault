@@ -3,7 +3,16 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#4f46e5">
     <title>{% block title %}Cloud Vault - Multi-User File Storage & Management{% endblock %}</title>
+
+    <!-- CloudVault Brand Icon & Favicon -->
+    <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='img/cloudvault-icon.svg', v=css_version) }}">
+    <link rel="icon" type="image/png" sizes="32x32" href="{{ url_for('static', filename='img/favicon-32x32.png', v=css_version) }}">
+    <link rel="icon" type="image/png" sizes="16x16" href="{{ url_for('static', filename='img/favicon-16x16.png', v=css_version) }}">
+    <link rel="shortcut icon" href="{{ url_for('static', filename='favicon.ico', v=css_version) }}">
+    <link rel="apple-touch-icon" sizes="180x180" href="{{ url_for('static', filename='img/apple-touch-icon.png', v=css_version) }}">
+    <link rel="manifest" href="{{ url_for('static', filename='manifest.json') }}">
     
     <!-- Local Precompiled Tailwind CSS (Ultra-fast, zero-CDN latency, 100% offline reliable) -->
     <link rel="stylesheet" href="{{ url_for('static', filename='css/tailwind.min.css') }}">
@@ -42,8 +51,8 @@
             <!-- Brand + Admin Pill -->
             <div class="cv-brand-group">
                 <a href="{{ url_for('index') }}" class="cv-brand-link">
-                    <div class="cv-brand-icon">
-                        <i data-lucide="cloud" class="w-5 h-5 text-white"></i>
+                    <div class="cv-brand-icon" style="background: transparent; box-shadow: 0 6px 16px -4px rgba(79, 70, 229, 0.55); overflow: hidden; padding: 0;">
+                        <img src="{{ url_for('static', filename='img/cloudvault-icon.svg', v=css_version) }}" alt="CloudVault" class="w-9 h-9 block" style="border-radius: 10px;">
                     </div>
                     <div>
                         <span class="cv-brand-title">CloudVault</span>

@@ -14,7 +14,7 @@ from functools import wraps
 
 from flask import (
     Flask, render_template, request, redirect, url_for, flash,
-    session, jsonify, send_file, abort
+    session, jsonify, send_file, abort, Response, stream_with_context
 )
 from flask.json.provider import DefaultJSONProvider
 from bson import ObjectId
@@ -44,7 +44,11 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_FOLDER = os.path.join(BASE_DIR, 'uploads')
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024  # 500 MB max per request
+# Allow high-GB files (movies, songs, archives); optional MAX_UPLOAD_GB env var can cap per-request size.
+# Large files (>2 MB) upload in 2 MB chunks so they never hit RAM or serverless body limits.
+_max_gb_env = os.environ.get('MAX_UPLOAD_GB', '').strip()
+app.config['MAX_CONTENT_LENGTH'] = int(float(_max_gb_env) * 1024 * 1024 * 1024) if _max_gb_env else None
+UPLOAD_CHUNK_SIZE = 2 * 1024 * 1024  # 2 MB per chunk (safe for Vercel 4.5 MB limit & Render 512 MB RAM)
 
 # Create local uploads folder only when filesystem is writable (skip on read-only serverless hosts like /var/task)
 try:
@@ -459,6 +463,8 @@ def upload_file():
         relative_paths = request.form.getlist('relative_paths')
         folder_cache = {}
         created_folders_count = 0
+        created_folder_ids = []
+        uploaded_file_ids = []
         top_uploaded_folder_id = None
 
         for idx, file_obj in enumerate(files_to_upload):
@@ -483,6 +489,7 @@ def upload_file():
                         root_parent_id=folder_id,
                         color='amber',
                         folder_cache=folder_cache,
+                        created_folder_ids=created_folder_ids,
                     )
                     target_folder_id = resolved_fid
                     created_folders_count += newly_created
@@ -540,7 +547,7 @@ def upload_file():
                 current_used += file_size
 
                 # Record and stream binary directly into MongoDB Atlas Cluster GridFS
-                database.add_file(
+                new_file_id = database.add_file(
                     user_id=user_id,
                     filename=raw_filename,
                     stored_filename=stored_filename,
@@ -553,6 +560,8 @@ def upload_file():
                     folder_id=target_folder_id,
                     is_common_disk=is_common_disk
                 )
+                if new_file_id:
+                    uploaded_file_ids.append(str(new_file_id))
 
                 action_type = 'COMMON_DISK_UPLOAD' if is_common_disk else 'FILE_UPLOAD'
                 target_desc = 'Common Disk' if is_common_disk else 'MongoDB Vault'
@@ -573,7 +582,9 @@ def upload_file():
             return jsonify({
                 'success': uploaded_count > 0,
                 'uploaded_count': uploaded_count,
+                'uploaded_file_ids': uploaded_file_ids,
                 'created_folders_count': created_folders_count,
+                'created_folder_ids': created_folder_ids,
                 'top_folder_id': top_uploaded_folder_id,
                 'errors': errors,
                 'message': msg
@@ -600,6 +611,206 @@ def upload_file():
         return redirect(url_for('dashboard'))
 
 # ----------------- Native Folder & Office Document Creation Routes -----------------
+
+@app.route('/api/upload/init', methods=['POST'])
+@login_required
+def api_upload_init():
+    """Initialize a chunked GridFS upload for large files (movies, songs, archives, multi-GB files)."""
+    try:
+        user_id = session['user_id']
+        user = database.get_user_by_id(user_id)
+        stats = database.get_user_storage_stats(user_id, user_quota=user.get('storage_quota') if user else None)
+
+        data = request.get_json(silent=True) or {}
+        rel_path = (data.get('relative_path') or '').strip()
+        rel_path_norm = rel_path.replace('\\', '/').lstrip('/')
+        raw_filename = (data.get('custom_filename') or '').strip()
+        orig_filename = os.path.basename(rel_path_norm) if rel_path_norm else (data.get('filename') or '').strip()
+        if not orig_filename:
+            return jsonify({'success': False, 'message': 'Filename is required.'}), 400
+
+        _, orig_ext = os.path.splitext(orig_filename)
+        if raw_filename:
+            _, c_ext = os.path.splitext(raw_filename)
+            if not c_ext and orig_ext:
+                raw_filename = f"{raw_filename}{orig_ext}"
+        else:
+            raw_filename = orig_filename
+
+        try:
+            total_size = int(data.get('file_size') or 0)
+        except Exception:
+            total_size = 0
+        if total_size < 0:
+            total_size = 0
+
+        if stats['used_bytes'] + total_size > stats['storage_quota']:
+            return jsonify({
+                'success': False,
+                'message': f"Storage quota exceeded for '{raw_filename}' ({format_bytes(total_size)} needed, {format_bytes(max(0, stats['storage_quota'] - stats['used_bytes']))} free)."
+            }), 400
+
+        folder_id = data.get('folder_id') or None
+        is_common_disk = bool(data.get('is_common_disk'))
+        created_folder_ids = []
+        created_folders_count = 0
+        top_uploaded_folder_id = None
+        target_folder_id = folder_id
+
+        if rel_path_norm and '/' in rel_path_norm and not is_common_disk:
+            rel_dir = os.path.dirname(rel_path_norm)
+            target_folder_id, created_folders_count, top_uploaded_folder_id = database.get_or_create_folder_path(
+                user_id=user_id,
+                rel_dir_path=rel_dir,
+                root_parent_id=folder_id,
+                color='amber',
+                created_folder_ids=created_folder_ids,
+            )
+
+        safe_name = secure_filename(raw_filename) or f"unnamed_{uuid.uuid4().hex[:8]}{orig_ext}"
+        category, ext = detect_file_category(raw_filename)
+        mime_type = (data.get('mime_type') or '').strip()
+        if not mime_type:
+            mime_type, _ = mimetypes.guess_type(raw_filename)
+        if not mime_type:
+            mime_type = 'application/octet-stream'
+
+        stored_filename = f"{uuid.uuid4().hex[:12]}_{safe_name}"
+        upload_id, _ = database.init_chunked_upload(
+            user_id=user_id,
+            filename=raw_filename,
+            stored_filename=stored_filename,
+            total_size=total_size,
+            file_ext=ext,
+            mime_type=mime_type,
+            category=category,
+            chunk_size=UPLOAD_CHUNK_SIZE,
+            folder_id=target_folder_id,
+            is_common_disk=is_common_disk,
+        )
+
+        return jsonify({
+            'success': True,
+            'upload_id': upload_id,
+            'chunk_size': UPLOAD_CHUNK_SIZE,
+            'created_folders_count': created_folders_count,
+            'created_folder_ids': created_folder_ids,
+            'top_folder_id': top_uploaded_folder_id,
+        })
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'success': False, 'message': f"Could not initialize upload: {str(e)}"}), 500
+
+
+@app.route('/api/upload/chunk', methods=['POST'])
+@login_required
+def api_upload_chunk():
+    """Receive one 2 MB binary chunk and store it directly in MongoDB GridFS fs.chunks."""
+    try:
+        upload_id = (request.form.get('upload_id') or '').strip()
+        chunk_index_raw = request.form.get('chunk_index')
+        chunk_file = request.files.get('chunk')
+        if not upload_id or chunk_index_raw is None or not chunk_file:
+            return jsonify({'success': False, 'message': 'Missing upload_id, chunk_index, or chunk data.'}), 400
+
+        chunk_bytes = chunk_file.read()
+        ok, err = database.save_upload_chunk(upload_id, session['user_id'], int(chunk_index_raw), chunk_bytes)
+        if not ok:
+            return jsonify({'success': False, 'message': err or 'Failed to store chunk.'}), 400
+        return jsonify({'success': True, 'chunk_index': int(chunk_index_raw), 'bytes': len(chunk_bytes)})
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'success': False, 'message': f"Chunk upload error: {str(e)}"}), 500
+
+
+@app.route('/api/upload/complete', methods=['POST'])
+@login_required
+def api_upload_complete():
+    """Finalize a chunked GridFS upload once all chunks have arrived."""
+    try:
+        data = request.get_json(silent=True) or {}
+        upload_id = (data.get('upload_id') or '').strip()
+        if not upload_id:
+            return jsonify({'success': False, 'message': 'Missing upload_id.'}), 400
+
+        info, err = database.complete_chunked_upload(upload_id, session['user_id'])
+        if not info:
+            return jsonify({'success': False, 'message': err or 'Could not finalize upload.'}), 400
+
+        action_type = 'COMMON_DISK_UPLOAD' if info['is_common_disk'] else 'FILE_UPLOAD'
+        target_desc = 'Common Disk' if info['is_common_disk'] else 'MongoDB Vault'
+        database.log_action(
+            session['user_id'],
+            action_type,
+            f"Uploaded '{info['filename']}' ({format_bytes(info['file_size'])}) to {target_desc}",
+            request.remote_addr,
+            username=session.get('username'),
+        )
+        return jsonify({
+            'success': True,
+            'uploaded_count': 1,
+            'uploaded_file_ids': [info['file_id']],
+            'message': f"Uploaded '{info['filename']}' ({format_bytes(info['file_size'])}) successfully to {target_desc}."
+        })
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'success': False, 'message': f"Finalize upload error: {str(e)}"}), 500
+
+
+@app.route('/api/upload/abort', methods=['POST'])
+@login_required
+def api_upload_abort():
+    """Abort an in-progress chunked upload and immediately delete all partial GridFS chunks."""
+    try:
+        data = request.get_json(silent=True) or {}
+        upload_id = (data.get('upload_id') or '').strip()
+        if upload_id:
+            database.abort_chunked_upload(upload_id, session['user_id'])
+        return jsonify({'success': True})
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
+@app.route('/api/upload/rollback', methods=['POST'])
+@login_required
+def api_upload_rollback():
+    """Cancel an in-progress upload batch by removing only files and newly-created empty folders from that batch."""
+    user_id = session['user_id']
+    data = request.get_json(silent=True) or {}
+    file_ids = data.get('file_ids') or []
+    folder_ids = data.get('folder_ids') or []
+
+    deleted_files = 0
+    for fid in file_ids:
+        fdoc = database.get_file_by_id(fid)
+        if not fdoc:
+            continue
+        if str(fdoc.get('user_id')) != str(user_id):
+            continue
+        if database.delete_file_record(fid):
+            deleted_files += 1
+
+    deleted_folders = database.delete_empty_folders_by_ids(folder_ids, user_id)
+
+    if deleted_files or deleted_folders:
+        database.log_action(
+            user_id,
+            'UPLOAD_CANCELLED',
+            f"Cancelled upload batch — removed {deleted_files} file(s) and {deleted_folders} empty folder(s).",
+            request.remote_addr,
+            username=session.get('username'),
+        )
+
+    return jsonify({
+        'success': True,
+        'deleted_files': deleted_files,
+        'deleted_folders': deleted_folders,
+        'message': f"Upload cancelled. Removed {deleted_files} file(s) and {deleted_folders} folder(s)."
+    })
+
 
 @app.route('/folders/create', methods=['POST'])
 @login_required
@@ -994,10 +1205,86 @@ def toggle_common_disk_route(file_id):
     database.log_action(user_id, 'COMMON_DISK_TOGGLE', message, request.remote_addr, username=session.get('username'))
     return redirect(request.referrer or url_for('dashboard'))
 
+def _stream_gridfs_response(file_record, as_attachment=False):
+    """Stream any file (including multi-GB movies/songs) from GridFS with HTTP Range support and ~1 MB RAM usage."""
+    STREAM_CHUNK = 1024 * 1024  # 1 MB stream buffer
+    grid_out = database.get_file_gridout(file_record)
+    if grid_out is None:
+        # Legacy disk fallback
+        binary_data = database.get_file_binary(file_record)
+        if binary_data is None:
+            abort(404, description="File content not found in MongoDB cluster.")
+        return send_file(
+            io.BytesIO(binary_data),
+            as_attachment=as_attachment,
+            download_name=file_record['filename'] if as_attachment else None,
+            mimetype=file_record.get('mime_type') or 'application/octet-stream',
+            conditional=True,
+        )
+
+    total_size = int(grid_out.length or 0)
+    mimetype = file_record.get('mime_type') or 'application/octet-stream'
+    filename = file_record.get('filename') or 'file'
+    range_header = request.headers.get('Range', None)
+
+    def _iter_range(start_pos, length_remaining):
+        try:
+            grid_out.seek(start_pos)
+            remaining = length_remaining
+            while remaining > 0:
+                read_size = min(STREAM_CHUNK, remaining)
+                data = grid_out.read(read_size)
+                if not data:
+                    break
+                remaining -= len(data)
+                yield data
+        finally:
+            try:
+                grid_out.close()
+            except Exception:
+                pass
+
+    base_headers = {
+        'Accept-Ranges': 'bytes',
+        'X-Content-Type-Options': 'nosniff',
+    }
+    if as_attachment:
+        safe_disp = filename.replace('"', "'").replace('\r', '').replace('\n', '')
+        base_headers['Content-Disposition'] = f'attachment; filename="{safe_disp}"'
+
+    if range_header and total_size > 0:
+        m = re.match(r'bytes=(\d*)-(\d*)', range_header.strip())
+        if m:
+            start_str, end_str = m.group(1), m.group(2)
+            if start_str == '' and end_str != '':
+                suffix = int(end_str)
+                start = max(0, total_size - suffix)
+                end = total_size - 1
+            else:
+                start = int(start_str) if start_str != '' else 0
+                end = int(end_str) if end_str != '' else total_size - 1
+            if start >= total_size or start > end:
+                try:
+                    grid_out.close()
+                except Exception:
+                    pass
+                resp = Response(status=416)
+                resp.headers['Content-Range'] = f'bytes */{total_size}'
+                return resp
+            end = min(end, total_size - 1)
+            length = end - start + 1
+            base_headers['Content-Range'] = f'bytes {start}-{end}/{total_size}'
+            base_headers['Content-Length'] = str(length)
+            return Response(stream_with_context(_iter_range(start, length)), status=206, mimetype=mimetype, headers=base_headers)
+
+    base_headers['Content-Length'] = str(total_size)
+    return Response(stream_with_context(_iter_range(0, total_size)), status=200, mimetype=mimetype, headers=base_headers)
+
+
 @app.route('/download/<file_id>')
 @login_required
 def download_file(file_id):
-    """Serve requested file directly from MongoDB cluster GridFS."""
+    """Stream requested file directly from MongoDB cluster GridFS (supports multi-GB files)."""
     file_record = database.get_file_by_id(file_id)
     if not file_record:
         abort(404, description="File not found in vault.")
@@ -1006,23 +1293,14 @@ def download_file(file_id):
     if not database.can_user_access_file(file_record, session['user_id'], session.get('role')):
         abort(403, description="Unauthorized file access.")
 
-    binary_data = database.get_file_binary(file_record)
-    if binary_data is None:
-        abort(404, description="File content not found in MongoDB cluster.")
-
     database.log_action(session['user_id'], 'FILE_DOWNLOAD', f"Downloaded '{file_record['filename']}'", request.remote_addr)
+    return _stream_gridfs_response(file_record, as_attachment=True)
 
-    return send_file(
-        io.BytesIO(binary_data),
-        as_attachment=True,
-        download_name=file_record['filename'],
-        mimetype=file_record['mime_type']
-    )
 
 @app.route('/preview/<file_id>')
 @login_required
 def preview_file(file_id):
-    """Stream inline file content directly from MongoDB cluster GridFS."""
+    """Stream inline file content directly from MongoDB cluster GridFS with HTTP Range seeking for movies & songs."""
     file_record = database.get_file_by_id(file_id)
     if not file_record:
         abort(404, description="File not found.")
@@ -1030,15 +1308,7 @@ def preview_file(file_id):
     if not database.can_user_access_file(file_record, session['user_id'], session.get('role')):
         abort(403, description="Unauthorized file access.")
 
-    binary_data = database.get_file_binary(file_record)
-    if binary_data is None:
-        abort(404, description="File content not found in MongoDB cluster.")
-
-    return send_file(
-        io.BytesIO(binary_data),
-        as_attachment=False,
-        mimetype=file_record['mime_type']
-    )
+    return _stream_gridfs_response(file_record, as_attachment=False)
 
 @app.route('/api/preview-text/<file_id>')
 @login_required
@@ -1642,13 +1912,16 @@ def error_403(e):
 
 @app.errorhandler(413)
 def error_413(e):
-    msg = "Uploaded file exceeds the maximum permissible limit (500 MB)."
+    msg = "Upload request exceeded the host's per-request payload limit. Large files should upload automatically in 2 MB chunks."
     if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
         return jsonify({'success': False, 'message': msg}), 413
     return render_template('error.html', code=413, message=msg), 413
 
 @app.route('/favicon.ico')
 def favicon():
+    ico_path = os.path.join(BASE_DIR, 'static', 'favicon.ico')
+    if os.path.exists(ico_path):
+        return send_file(ico_path, mimetype='image/x-icon', max_age=86400)
     return '', 204
 
 @app.errorhandler(500)

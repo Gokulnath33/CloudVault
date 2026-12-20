@@ -826,7 +826,7 @@
                                     Drop files or folders here to upload into <span class="text-brand-400">{{ 'Common Disk' if current_view == 'common' else (current_folder['name'] if current_folder else 'My Vault') }}</span>
                                 </div>
                                 <div class="text-[11px] text-slate-400 mt-0.5">
-                                    Images, Word, Excel, PowerPoint, PDFs, Code, Media &amp; Archives &bull; Subfolders preserved
+                                    Images, Word, Excel, PDFs, Code, Large Movies, Songs &amp; Archives &bull; Chunked high-GB uploads &bull; Subfolders preserved
                                 </div>
                             </div>
                         </div>
@@ -842,12 +842,26 @@
                     {% endif %}
 
                     <!-- Upload Progress Bar (hidden by default) -->
-                    <div id="uploadProgressContainer" class="hidden mt-3 p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-                        <div class="flex items-center justify-between text-xs mb-1.5">
-                            <span id="uploadStatusText" class="font-medium text-brand-300 flex items-center gap-2">
-                                <i data-lucide="loader-2" class="w-4 h-4 animate-spin text-brand-400"></i> Uploading files...
+                    <div id="uploadProgressContainer" class="hidden mt-3 p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-2.5">
+                        <div class="flex items-center justify-between gap-3 text-xs flex-wrap">
+                            <span id="uploadStatusText" class="font-medium text-brand-300 flex items-center gap-2 min-w-0 flex-1">
+                                <i data-lucide="loader-2" class="w-4 h-4 animate-spin text-brand-400 flex-shrink-0"></i> Uploading files...
                             </span>
-                            <span id="uploadPercentText" class="font-mono text-white font-semibold">0%</span>
+                            <div class="flex items-center gap-2 flex-shrink-0">
+                                <span id="uploadPercentText" class="font-mono text-white font-semibold mr-1">0%</span>
+                                <div id="uploadActionButtons" class="hidden flex items-center gap-1.5">
+                                    <button type="button" id="uploadCommitBtn" onclick="commitActiveUpload()"
+                                            title="Save files already uploaded so far and stop uploading the rest"
+                                            class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 flex items-center gap-1 transition disabled:opacity-50 disabled:cursor-not-allowed">
+                                        <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i> Commit
+                                    </button>
+                                    <button type="button" id="uploadCancelBtn" onclick="cancelActiveUpload()"
+                                            title="Cancel the entire upload and remove files uploaded in this batch"
+                                            class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 flex items-center gap-1 transition disabled:opacity-50 disabled:cursor-not-allowed">
+                                        <i data-lucide="x-circle" class="w-3.5 h-3.5"></i> Cancel
+                                    </button>
+                                </div>
+                            </div>
                         </div>
                         <div class="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
                             <div id="uploadProgressBar" class="h-full bg-brand-500 rounded-full transition-all duration-200" style="width: 0%"></div>
@@ -2215,7 +2229,207 @@
         });
     }
 
+    // Tracks an in-progress upload batch so Commit / Cancel work cleanly mid-transfer
+    const activeUploadState = {
+        inProgress: false,
+        xhr: null,
+        action: null, // null | 'commit' | 'cancel'
+        uploadedFileIds: [],
+        createdFolderIds: [],
+    };
+
+    function setUploadActionButtons(visible, disabled = false) {
+        const wrap = document.getElementById('uploadActionButtons');
+        const commitBtn = document.getElementById('uploadCommitBtn');
+        const cancelBtn = document.getElementById('uploadCancelBtn');
+        if (wrap) {
+            wrap.classList.toggle('hidden', !visible);
+        }
+        if (commitBtn) commitBtn.disabled = disabled;
+        if (cancelBtn) cancelBtn.disabled = disabled;
+    }
+
+    function commitActiveUpload() {
+        if (!activeUploadState.inProgress || activeUploadState.action) return;
+        activeUploadState.action = 'commit';
+        setUploadActionButtons(true, true);
+        statusText.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin text-emerald-400"></i> Saving uploaded files and stopping remaining uploads...`;
+        lucide.createIcons({ root: statusText });
+        if (activeUploadState.xhr) {
+            try { activeUploadState.xhr.abort(); } catch (_) {}
+        }
+    }
+
+    function cancelActiveUpload() {
+        if (!activeUploadState.inProgress || activeUploadState.action) return;
+        activeUploadState.action = 'cancel';
+        setUploadActionButtons(true, true);
+        statusText.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin text-rose-400"></i> Cancelling upload and cleaning up...`;
+        lucide.createIcons({ root: statusText });
+        if (activeUploadState.xhr) {
+            try { activeUploadState.xhr.abort(); } catch (_) {}
+        }
+    }
+
+    const CV_CHUNK_THRESHOLD = 2 * 1024 * 1024; // Files > 2 MB upload in 2 MB GridFS chunks (supports multi-GB movies & songs)
+
+    function sendChunkXhr(uploadId, chunkIndex, blob, onProgress) {
+        return new Promise((resolve) => {
+            const fd = new FormData();
+            fd.append('upload_id', uploadId);
+            fd.append('chunk_index', String(chunkIndex));
+            fd.append('chunk', blob, `chunk_${chunkIndex}`);
+
+            const xhr = new XMLHttpRequest();
+            activeUploadState.xhr = xhr;
+            xhr.open('POST', '/api/upload/chunk', true);
+            xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+
+            xhr.upload.onprogress = (e) => {
+                if (e.lengthComputable && typeof onProgress === 'function') {
+                    onProgress(e.loaded);
+                }
+            };
+
+            xhr.onload = () => {
+                if (activeUploadState.xhr === xhr) activeUploadState.xhr = null;
+                let res = null;
+                try { res = JSON.parse(xhr.responseText); } catch (_) { res = null; }
+                if (xhr.status >= 200 && xhr.status < 300 && res && res.success) {
+                    resolve({ ok: true, res });
+                } else {
+                    resolve({
+                        ok: false,
+                        status: xhr.status,
+                        message: (res && res.message) || `Chunk error (Status ${xhr.status})`
+                    });
+                }
+            };
+
+            xhr.onabort = () => {
+                if (activeUploadState.xhr === xhr) activeUploadState.xhr = null;
+                resolve({ ok: false, aborted: true });
+            };
+
+            xhr.onerror = () => {
+                if (activeUploadState.xhr === xhr) activeUploadState.xhr = null;
+                resolve({ ok: false, status: 0, message: 'Network error uploading chunk.' });
+            };
+
+            xhr.send(fd);
+        });
+    }
+
+    async function abortChunkedSession(uploadId) {
+        if (!uploadId) return;
+        try {
+            await fetch('/api/upload/abort', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                body: JSON.stringify({ upload_id: uploadId })
+            });
+        } catch (_) {}
+    }
+
+    async function uploadChunkedFileAjax(file, customName, relPath, folderId, isCommon, onProgress) {
+        let initData;
+        try {
+            const initResp = await fetch('/api/upload/init', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                body: JSON.stringify({
+                    filename: file.name,
+                    custom_filename: customName || '',
+                    relative_path: relPath || '',
+                    file_size: file.size || 0,
+                    mime_type: file.type || '',
+                    folder_id: folderId || null,
+                    is_common_disk: !!isCommon,
+                })
+            });
+            initData = await initResp.json();
+            if (!initResp.ok || !initData.success) {
+                return { ok: false, status: initResp.status, message: (initData && initData.message) || `Init failed (${initResp.status})` };
+            }
+        } catch (_) {
+            return { ok: false, status: 0, message: 'Network error starting large file upload.' };
+        }
+
+        const uploadId = initData.upload_id;
+        const chunkSize = initData.chunk_size || CV_CHUNK_THRESHOLD;
+        const totalChunks = Math.max(1, Math.ceil((file.size || 0) / chunkSize));
+        let topFolderId = initData.top_folder_id || null;
+        let createdFoldersCount = initData.created_folders_count || 0;
+        const createdFolderIds = Array.isArray(initData.created_folder_ids) ? initData.created_folder_ids : [];
+
+        // Record created folders immediately so Cancel cleans them up if aborted mid-movie
+        if (createdFolderIds.length > 0) {
+            activeUploadState.createdFolderIds.push(...createdFolderIds);
+        }
+
+        for (let idx = 0; idx < totalChunks; idx++) {
+            if (activeUploadState.action) {
+                await abortChunkedSession(uploadId);
+                return { ok: false, aborted: true, top_folder_id: topFolderId, created_folders_count: createdFoldersCount };
+            }
+
+            const start = idx * chunkSize;
+            const end = Math.min(file.size, start + chunkSize);
+            const blob = file.slice(start, end);
+
+            let chunkRes = null;
+            for (let attempt = 0; attempt < 3; attempt++) {
+                if (activeUploadState.action) break;
+                chunkRes = await sendChunkXhr(uploadId, idx, blob, (chunkLoaded) => {
+                    if (typeof onProgress === 'function') {
+                        onProgress(Math.min(file.size, start + chunkLoaded), file.size);
+                    }
+                });
+                if (chunkRes.ok || chunkRes.aborted) break;
+                await new Promise(r => setTimeout(r, 600 * (attempt + 1)));
+            }
+
+            if (!chunkRes || chunkRes.aborted || activeUploadState.action) {
+                await abortChunkedSession(uploadId);
+                return { ok: false, aborted: true, top_folder_id: topFolderId, created_folders_count: createdFoldersCount };
+            }
+
+            if (!chunkRes.ok) {
+                await abortChunkedSession(uploadId);
+                return { ok: false, status: chunkRes.status, message: chunkRes.message || 'Chunk upload failed.' };
+            }
+        }
+
+        // Finalize file in GridFS
+        try {
+            const compResp = await fetch('/api/upload/complete', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                body: JSON.stringify({ upload_id: uploadId })
+            });
+            const compData = await compResp.json();
+            if (!compResp.ok || !compData.success) {
+                await abortChunkedSession(uploadId);
+                return { ok: false, status: compResp.status, message: (compData && compData.message) || 'Failed to finalize upload.' };
+            }
+            return {
+                ok: true,
+                res: {
+                    ...compData,
+                    top_folder_id: topFolderId,
+                    created_folders_count: createdFoldersCount,
+                    created_folder_ids: [], // Already pushed into activeUploadState.createdFolderIds
+                }
+            };
+        } catch (_) {
+            return { ok: false, status: 0, message: 'Network error finalizing large file upload.' };
+        }
+    }
+
     function uploadSingleFileAjax(file, customName, relPath, folderId, isCommon, onProgress) {
+        if (file && file.size > CV_CHUNK_THRESHOLD) {
+            return uploadChunkedFileAjax(file, customName, relPath, folderId, isCommon, onProgress);
+        }
         return new Promise((resolve) => {
             const formData = new FormData();
             formData.append('files', file);
@@ -2225,6 +2439,7 @@
             if (isCommon) formData.append('is_common_disk', isCommon);
 
             const xhr = new XMLHttpRequest();
+            activeUploadState.xhr = xhr;
             xhr.open('POST', '/upload', true);
             xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
 
@@ -2235,6 +2450,7 @@
             };
 
             xhr.onload = () => {
+                if (activeUploadState.xhr === xhr) activeUploadState.xhr = null;
                 let res = null;
                 try {
                     res = JSON.parse(xhr.responseText);
@@ -2258,7 +2474,13 @@
                 }
             };
 
+            xhr.onabort = () => {
+                if (activeUploadState.xhr === xhr) activeUploadState.xhr = null;
+                resolve({ ok: false, aborted: true, message: 'Upload stopped by user.' });
+            };
+
             xhr.onerror = () => {
+                if (activeUploadState.xhr === xhr) activeUploadState.xhr = null;
                 resolve({ ok: false, status: 0, message: 'Network connection error during upload.' });
             };
 
@@ -2275,11 +2497,18 @@
         const isFolderBatch = Array.isArray(relativePaths) && relativePaths.length > 0;
         const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
 
+        activeUploadState.inProgress = true;
+        activeUploadState.xhr = null;
+        activeUploadState.action = null;
+        activeUploadState.uploadedFileIds = [];
+        activeUploadState.createdFolderIds = [];
+
         progressContainer.classList.remove('hidden');
         progressBar.style.width = '0%';
         progressBar.classList.remove('bg-emerald-500', 'bg-rose-500', 'bg-amber-500');
         progressBar.classList.add('bg-brand-500');
         percentText.innerText = '0%';
+        setUploadActionButtons(true, false);
 
         let uploadedBytesDone = 0;
         let uploadedCount = 0;
@@ -2289,12 +2518,15 @@
 
         // Upload one file per request so large folders never crash server RAM/timeouts
         for (let i = 0; i < files.length; i++) {
+            if (activeUploadState.action) break;
+
             const file = files[i];
             const relPath = (relativePaths && relativePaths[i]) ? relativePaths[i] : '';
             const customName = (customNames && customNames[i]) ? customNames[i] : '';
             const displayLabel = escapeHtmlJs(relPath || customName || file.name);
+            const sizeBadge = formatBytesJs(file.size);
 
-            statusText.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin text-brand-400"></i> Uploading ${i + 1}/${files.length}: <span class="font-mono text-white truncate max-w-[260px] inline-block align-bottom">${displayLabel}</span>`;
+            statusText.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin text-brand-400 flex-shrink-0"></i> Uploading ${i + 1}/${files.length}: <span class="font-mono text-white truncate max-w-[240px] inline-block align-bottom">${displayLabel}</span> <span id="uploadActiveBytesText" class="text-[10px] font-mono text-slate-400 ml-1">(0 B / ${sizeBadge})</span>`;
             lucide.createIcons({ root: statusText });
 
             const result = await uploadSingleFileAjax(
@@ -2304,6 +2536,7 @@
                 folderId,
                 isCommon,
                 (loaded, total) => {
+                    if (activeUploadState.action) return;
                     const effectiveTotal = totalBytes > 0 ? totalBytes : (files.length * Math.max(total, 1));
                     const effectiveLoaded = totalBytes > 0
                         ? (uploadedBytesDone + loaded)
@@ -2311,34 +2544,117 @@
                     const pct = Math.min(99, Math.round((effectiveLoaded / effectiveTotal) * 100));
                     progressBar.style.width = pct + '%';
                     percentText.innerText = pct + '%';
+                    const bytesEl = document.getElementById('uploadActiveBytesText');
+                    if (bytesEl) {
+                        bytesEl.innerText = `(${formatBytesJs(loaded)} / ${formatBytesJs(file.size)})`;
+                    }
                 }
             );
+
+            if (result.aborted) {
+                break;
+            }
 
             uploadedBytesDone += (file.size || 0);
             if (result.ok) {
                 uploadedCount += (result.res.uploaded_count || 1);
                 createdFolders += (result.res.created_folders_count || 0);
+                if (Array.isArray(result.res.uploaded_file_ids)) {
+                    activeUploadState.uploadedFileIds.push(...result.res.uploaded_file_ids);
+                }
+                if (Array.isArray(result.res.created_folder_ids)) {
+                    activeUploadState.createdFolderIds.push(...result.res.created_folder_ids);
+                }
                 if (!topFolderId && result.res.top_folder_id) {
                     topFolderId = result.res.top_folder_id;
                 }
             } else {
                 failures.push(`${relPath || file.name}: ${result.message}`);
             }
+
+            if (activeUploadState.action) break;
         }
 
-        progressBar.style.width = '100%';
-        percentText.innerText = '100%';
+        const userAction = activeUploadState.action;
+        const rollbackFileIds = [...activeUploadState.uploadedFileIds];
+        const rollbackFolderIds = [...activeUploadState.createdFolderIds];
+
+        activeUploadState.inProgress = false;
+        activeUploadState.xhr = null;
+        activeUploadState.action = null;
+        setUploadActionButtons(false, false);
+
         resetUploadInputs();
         stagedUploadFiles = [];
         stagedFolderEntries = [];
         stagedOriginalRootFolder = '';
         stagedUploadMode = 'files';
 
+        // Handle explicit CANCEL: remove everything uploaded in this batch
+        if (userAction === 'cancel') {
+            let removedMsg = 'Upload cancelled.';
+            if (rollbackFileIds.length > 0 || rollbackFolderIds.length > 0) {
+                try {
+                    const rbResp = await fetch('/api/upload/rollback', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+                        body: JSON.stringify({ file_ids: rollbackFileIds, folder_ids: rollbackFolderIds })
+                    });
+                    const rbData = await rbResp.json();
+                    if (rbData && rbData.success) {
+                        removedMsg = rbData.message || removedMsg;
+                    }
+                } catch (_) {
+                    removedMsg = `Upload cancelled (${rollbackFileIds.length} uploaded file(s) may need manual removal).`;
+                }
+            } else {
+                removedMsg = 'Upload cancelled. No files were saved.';
+            }
+            progressBar.style.width = '0%';
+            percentText.innerText = 'Cancelled';
+            progressBar.classList.remove('bg-brand-500', 'bg-emerald-500', 'bg-amber-500');
+            progressBar.classList.add('bg-rose-500');
+            statusText.innerHTML = `<i data-lucide="x-circle" class="w-4 h-4 text-rose-400 flex-shrink-0"></i> ${escapeHtmlJs(removedMsg)}`;
+            lucide.createIcons({ root: statusText });
+            return;
+        }
+
+        // Handle explicit COMMIT: keep what already finished, discard the rest
+        if (userAction === 'commit') {
+            if (uploadedCount > 0) {
+                progressBar.style.width = '100%';
+                percentText.innerText = 'Committed';
+                progressBar.classList.remove('bg-brand-500', 'bg-rose-500');
+                progressBar.classList.add('bg-emerald-500');
+                statusText.innerHTML = `<i data-lucide="check-circle-2" class="w-4 h-4 text-emerald-400 flex-shrink-0"></i> Committed ${uploadedCount} of ${files.length} file(s). Remaining uploads cancelled.`;
+                lucide.createIcons({ root: statusText });
+                setTimeout(() => {
+                    if (topFolderId && !folderId && !isCommon) {
+                        window.location.href = `/dashboard?folder_id=${encodeURIComponent(topFolderId)}`;
+                    } else {
+                        window.location.reload();
+                    }
+                }, 700);
+            } else {
+                progressBar.style.width = '0%';
+                percentText.innerText = 'Stopped';
+                progressBar.classList.remove('bg-brand-500', 'bg-emerald-500', 'bg-rose-500');
+                progressBar.classList.add('bg-amber-500');
+                statusText.innerHTML = `<i data-lucide="alert-triangle" class="w-4 h-4 text-amber-400 flex-shrink-0"></i> Stopped before any file finished uploading (0 saved).`;
+                lucide.createIcons({ root: statusText });
+            }
+            return;
+        }
+
+        // Normal completion
+        progressBar.style.width = '100%';
+        percentText.innerText = '100%';
+
         if (uploadedCount > 0 && failures.length === 0) {
             const summary = isFolderBatch
                 ? `Uploaded ${uploadedCount} file(s) across ${createdFolders} new folder(s) to MongoDB Vault.`
                 : `Uploaded ${uploadedCount} file(s) successfully to ${isCommon ? 'Common Disk' : 'MongoDB Vault'}.`;
-            statusText.innerHTML = `<i data-lucide="check-circle" class="w-4 h-4 text-emerald-400"></i> ${escapeHtmlJs(summary)}`;
+            statusText.innerHTML = `<i data-lucide="check-circle" class="w-4 h-4 text-emerald-400 flex-shrink-0"></i> ${escapeHtmlJs(summary)}`;
             progressBar.classList.remove('bg-brand-500');
             progressBar.classList.add('bg-emerald-500');
             lucide.createIcons({ root: statusText });
@@ -2351,7 +2667,7 @@
             }, 350);
         } else if (uploadedCount > 0 && failures.length > 0) {
             const firstErr = escapeHtmlJs(failures[0]);
-            statusText.innerHTML = `<i data-lucide="alert-triangle" class="w-4 h-4 text-amber-400"></i> Uploaded ${uploadedCount}/${files.length}. ${failures.length} failed (${firstErr})`;
+            statusText.innerHTML = `<i data-lucide="alert-triangle" class="w-4 h-4 text-amber-400 flex-shrink-0"></i> Uploaded ${uploadedCount}/${files.length}. ${failures.length} failed (${firstErr})`;
             progressBar.classList.remove('bg-brand-500');
             progressBar.classList.add('bg-amber-500');
             lucide.createIcons({ root: statusText });
@@ -2364,7 +2680,7 @@
             }, 1800);
         } else {
             const firstErr = escapeHtmlJs(failures[0] || 'Upload failed.');
-            statusText.innerHTML = `<i data-lucide="alert-circle" class="w-4 h-4 text-rose-400"></i> ${firstErr}`;
+            statusText.innerHTML = `<i data-lucide="alert-circle" class="w-4 h-4 text-rose-400 flex-shrink-0"></i> ${firstErr}`;
             progressBar.classList.remove('bg-brand-500');
             progressBar.classList.add('bg-rose-500');
             lucide.createIcons({ root: statusText });

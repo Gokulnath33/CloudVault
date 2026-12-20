@@ -187,6 +187,11 @@ def init_db():
     db.settings.create_index([('key', ASCENDING)], unique=True)
     db.files.create_index([('user_id', ASCENDING), ('created_at', DESCENDING)])
     db.files.create_index([('is_common_disk', ASCENDING), ('created_at', DESCENDING)])
+    db.upload_sessions.create_index([('user_id', ASCENDING)])
+    try:
+        db['fs.chunks'].create_index([('files_id', ASCENDING), ('n', ASCENDING)], unique=True)
+    except Exception:
+        pass
 
     # Seed default Admin account if not present (username is always Gmail ID)
     admin = db.users.find_one({'role': 'admin'})
@@ -628,6 +633,141 @@ def add_file(user_id, filename, stored_filename, file_path, file_size, file_ext,
     }
     result = db.files.insert_one(file_doc)
     return str(result.inserted_id)
+
+def get_file_gridout(file_doc):
+    """Return an open GridOut stream for a file without loading the entire file into RAM."""
+    db = get_db()
+    if isinstance(file_doc, str):
+        file_doc = get_file_by_id(file_doc)
+    if not file_doc or not file_doc.get('gridfs_id'):
+        return None
+    try:
+        fs = gridfs.GridFS(db)
+        return fs.get(ObjectId(file_doc['gridfs_id']))
+    except Exception as e:
+        print(f" [!] GridFS stream open notice: {e}")
+        return None
+
+def init_chunked_upload(user_id, filename, stored_filename, total_size, file_ext, mime_type, category, chunk_size, folder_id=None, is_common_disk=False):
+    """Start a chunked GridFS upload session with a pre-allocated GridFS file ObjectId."""
+    db = get_db()
+    gridfs_id = ObjectId()
+    session_doc = {
+        'user_id': str(user_id),
+        'gridfs_id': gridfs_id,
+        'filename': filename,
+        'stored_filename': stored_filename,
+        'total_size': int(total_size),
+        'file_ext': (file_ext or '').lower(),
+        'mime_type': mime_type or 'application/octet-stream',
+        'category': (category or 'other').lower(),
+        'chunk_size': int(chunk_size),
+        'folder_id': str(folder_id) if folder_id else None,
+        'is_common_disk': bool(is_common_disk),
+        'uploaded_bytes': 0,
+        'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+    }
+    res = db.upload_sessions.insert_one(session_doc)
+    return str(res.inserted_id), str(gridfs_id)
+
+def save_upload_chunk(upload_id, user_id, chunk_index, chunk_bytes):
+    """Write one binary chunk directly into GridFS fs.chunks (idempotent upsert by files_id + n)."""
+    from bson import Binary
+    db = get_db()
+    try:
+        oid = ObjectId(upload_id)
+    except Exception:
+        return False, "Invalid upload session ID."
+
+    sess = db.upload_sessions.find_one({'_id': oid, 'user_id': str(user_id)})
+    if not sess:
+        return False, "Upload session not found or expired."
+
+    idx = int(chunk_index)
+    if idx < 0:
+        return False, "Invalid chunk index."
+
+    db['fs.chunks'].update_one(
+        {'files_id': sess['gridfs_id'], 'n': idx},
+        {'$set': {'files_id': sess['gridfs_id'], 'n': idx, 'data': Binary(chunk_bytes)}},
+        upsert=True
+    )
+    return True, None
+
+def complete_chunked_upload(upload_id, user_id):
+    """Finalize a chunked GridFS upload by writing fs.files and the CloudVault files metadata record."""
+    db = get_db()
+    try:
+        oid = ObjectId(upload_id)
+    except Exception:
+        return None, "Invalid upload session ID."
+
+    sess = db.upload_sessions.find_one({'_id': oid, 'user_id': str(user_id)})
+    if not sess:
+        return None, "Upload session not found or already finalized."
+
+    gridfs_id = sess['gridfs_id']
+    # Compute actual uploaded byte length from chunks for integrity
+    pipeline = [
+        {'$match': {'files_id': gridfs_id}},
+        {'$group': {'_id': None, 'total': {'$sum': {'$binarySize': '$data'}}, 'count': {'$sum': 1}}}
+    ]
+    agg = list(db['fs.chunks'].aggregate(pipeline))
+    actual_length = int(agg[0]['total']) if agg else 0
+    if sess.get('total_size', 0) > 0 and actual_length != int(sess['total_size']):
+        return None, f"Incomplete upload: received {actual_length} of {sess['total_size']} bytes."
+
+    from datetime import timezone
+    fs_file_doc = {
+        '_id': gridfs_id,
+        'length': actual_length,
+        'chunkSize': int(sess['chunk_size']),
+        'uploadDate': datetime.now(timezone.utc),
+        'filename': sess['filename'],
+        'contentType': sess['mime_type'],
+        'user_id': str(user_id),
+    }
+    db['fs.files'].replace_one({'_id': gridfs_id}, fs_file_doc, upsert=True)
+
+    file_doc = {
+        'user_id': str(user_id),
+        'filename': sess['filename'],
+        'stored_filename': sess['stored_filename'],
+        'folder_id': sess.get('folder_id'),
+        'gridfs_id': str(gridfs_id),
+        'file_path': None,
+        'file_size': actual_length,
+        'file_ext': sess['file_ext'],
+        'mime_type': sess['mime_type'],
+        'category': sess['category'],
+        'is_common_disk': bool(sess.get('is_common_disk')),
+        'shared_with': [],
+        'shared_with_emails': [],
+        'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+    }
+    res = db.files.insert_one(file_doc)
+    db.upload_sessions.delete_one({'_id': oid})
+    return {
+        'file_id': str(res.inserted_id),
+        'filename': sess['filename'],
+        'file_size': actual_length,
+        'is_common_disk': bool(sess.get('is_common_disk')),
+    }, None
+
+def abort_chunked_upload(upload_id, user_id):
+    """Cancel an in-progress chunked upload and purge all uploaded GridFS chunks immediately."""
+    db = get_db()
+    try:
+        oid = ObjectId(upload_id)
+    except Exception:
+        return False
+    sess = db.upload_sessions.find_one({'_id': oid, 'user_id': str(user_id)})
+    if not sess:
+        return False
+    db['fs.chunks'].delete_many({'files_id': sess['gridfs_id']})
+    db['fs.files'].delete_one({'_id': sess['gridfs_id']})
+    db.upload_sessions.delete_one({'_id': oid})
+    return True
 
 def get_file_binary(file_doc):
     """
@@ -1204,7 +1344,7 @@ def create_folder(user_id, folder_name, color='indigo', parent_id=None):
     res = db.folders.insert_one(folder_doc)
     return str(res.inserted_id)
 
-def get_or_create_folder_path(user_id, rel_dir_path, root_parent_id=None, color='amber', folder_cache=None):
+def get_or_create_folder_path(user_id, rel_dir_path, root_parent_id=None, color='amber', folder_cache=None, created_folder_ids=None):
     """Ensure every folder along rel_dir_path exists under root_parent_id and return (leaf_id, created_count, top_folder_id)."""
     if folder_cache is None:
         folder_cache = {}
@@ -1245,6 +1385,8 @@ def get_or_create_folder_path(user_id, rel_dir_path, root_parent_id=None, color=
         else:
             next_id = create_folder(uid, seg, color=color, parent_id=current_parent)
             created_count += 1
+            if created_folder_ids is not None:
+                created_folder_ids.append(next_id)
 
         folder_cache[cache_key] = next_id
         if top_folder_id is None:
@@ -1252,6 +1394,42 @@ def get_or_create_folder_path(user_id, rel_dir_path, root_parent_id=None, color=
         current_parent = next_id
 
     return current_parent, created_count, top_folder_id
+
+def delete_empty_folders_by_ids(folder_ids, user_id):
+    """Delete only the specified folders owned by user_id that have no files or child folders (deepest first)."""
+    if not folder_ids:
+        return 0
+    db = get_db()
+    uid = str(user_id)
+    deleted = 0
+    # Iterate in reverse order (deepest child folders first) so parent becomes empty once children are removed
+    unique_ids = []
+    seen = set()
+    for fid in reversed(list(folder_ids)):
+        s = str(fid).strip()
+        if s and s not in seen:
+            seen.add(s)
+            unique_ids.append(s)
+
+    for _ in range(len(unique_ids) + 1):
+        removed_this_pass = 0
+        for fid_str in list(unique_ids):
+            try:
+                oid = ObjectId(fid_str)
+            except Exception:
+                unique_ids.remove(fid_str)
+                continue
+            has_files = db.files.find_one({'folder_id': fid_str}, {'_id': 1})
+            has_children = db.folders.find_one({'parent_id': fid_str, 'user_id': uid}, {'_id': 1})
+            if not has_files and not has_children:
+                res = db.folders.delete_one({'_id': oid, 'user_id': uid})
+                if res.deleted_count > 0:
+                    deleted += 1
+                    removed_this_pass += 1
+                unique_ids.remove(fid_str)
+        if removed_this_pass == 0:
+            break
+    return deleted
 
 def get_user_folders(user_id):
     """Retrieve only top-level (main) folders owned by a user (excludes subfolders)."""
