@@ -715,10 +715,18 @@ def get_user_files(user_id, category=None, search=None, sort_by='newest', folder
 
 # --- Common Disk & Direct Sharing Operations ---
 
-def get_common_disk_files(category=None, search=None, sort_by='newest'):
-    """Retrieve all files published to the Common Disk (accessible to all vault users)."""
+def get_common_disk_files(category=None, search=None, sort_by='newest', viewer_user_id=None):
+    """Retrieve Common Disk public files plus files shared directly with viewer_user_id."""
     db = get_db()
-    query = {'is_common_disk': True}
+    if viewer_user_id:
+        query = {
+            '$or': [
+                {'is_common_disk': True},
+                {'shared_with': str(viewer_user_id)},
+            ]
+        }
+    else:
+        query = {'is_common_disk': True}
 
     if category and category.lower() != 'all':
         query['category'] = category.lower()
@@ -786,11 +794,12 @@ def get_shared_with_me_files(user_id, category=None, search=None, sort_by='newes
             f['owner_name'] = users_map.get(f.get('user_id'), 'Vault Member')
     return files
 
-def get_common_disk_stats():
-    """Retrieve total files and storage metrics for the Common Disk."""
+def get_common_disk_stats(viewer_user_id=None):
+    """Retrieve total files and storage metrics for the Common Disk (including files shared with viewer)."""
     db = get_db()
+    match_stage = {'$or': [{'is_common_disk': True}, {'shared_with': str(viewer_user_id)}]} if viewer_user_id else {'is_common_disk': True}
     pipeline = [
-        {'$match': {'is_common_disk': True}},
+        {'$match': match_stage},
         {'$group': {
             '_id': None,
             'file_count': {'$sum': 1},
@@ -811,22 +820,32 @@ def get_common_disk_stats():
 
 def share_file_with_user(file_id, owner_id, recipient_identifier, note=''):
     """
-    Share a file directly with another user by their Gmail ID / email identifier.
+    Share a file directly with another user by username, Gmail/email, OR phone number.
     Returns (success: bool, message: str, recipient_dict: dict|None).
     """
     db = get_db()
-    clean_id = recipient_identifier.strip().lower()
+    raw_id = recipient_identifier.strip()
+    clean_id = raw_id.lower()
+    clean_phone = re.sub(r'\s+', '', raw_id)
+    digits_only = re.sub(r'\D', '', raw_id)
 
-    # 1. Lookup recipient user
-    recipient = db.users.find_one({
-        '$or': [
-            {'email': {'$regex': f"^{re.escape(clean_id)}$", '$options': 'i'}},
-            {'username': {'$regex': f"^{re.escape(clean_id)}$", '$options': 'i'}}
-        ]
-    })
+    or_clauses = [
+        {'email': clean_id},
+        {'username': clean_id},
+        {'email': {'$regex': f"^{re.escape(clean_id)}$", '$options': 'i'}},
+        {'username': {'$regex': f"^{re.escape(clean_id)}$", '$options': 'i'}},
+        {'phone_number': raw_id},
+    ]
+    if clean_phone and clean_phone != raw_id:
+        or_clauses.append({'phone_number': clean_phone})
+    if len(digits_only) >= 10:
+        or_clauses.append({'phone_number': {'$regex': f"{re.escape(digits_only[-10:])}$"}})
+
+    # 1. Lookup recipient user by email, username, or phone number
+    recipient = db.users.find_one({'$or': or_clauses})
 
     if not recipient:
-        return False, f"No user found with Gmail ID '{clean_id}'. Please ensure they are registered.", None
+        return False, f"No user found matching '{raw_id}'. Please check their email/username or phone number.", None
 
     recipient_uid = str(recipient['_id'])
     recipient_email = recipient.get('email') or recipient.get('username')
@@ -861,7 +880,7 @@ def share_file_with_user(file_id, owner_id, recipient_identifier, note=''):
         }
     )
 
-    # 4. Record share event in file_shares collection
+    # 4. Record share event in file_shares collection (pending until recipient accepts/declines)
     db.file_shares.update_one(
         {'file_id': str(file_id), 'recipient_id': recipient_uid},
         {
@@ -870,9 +889,13 @@ def share_file_with_user(file_id, owner_id, recipient_identifier, note=''):
                 'filename': file_doc.get('filename', 'Unknown'),
                 'owner_id': str(owner_id),
                 'owner_email': owner_user.get('email') if owner_user else 'Unknown',
+                'owner_phone': owner_user.get('phone_number', '') if owner_user else '',
                 'recipient_id': recipient_uid,
                 'recipient_email': recipient_email,
                 'note': note.strip(),
+                'status': 'pending',
+                'received_file_id': None,
+                'responded_at': None,
                 'shared_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             }
         },
@@ -960,14 +983,198 @@ def get_shareable_users(exclude_user_id=None):
             query['_id'] = {'$ne': ObjectId(exclude_user_id)}
         except Exception:
             pass
-    cursor = db.users.find(query, {'email': 1, 'username': 1, 'role': 1}).sort('email', ASCENDING)
-    return [{'id': str(u['_id']), 'email': u.get('email') or u.get('username'), 'username': u.get('username')} for u in cursor]
+    cursor = db.users.find(query, {'email': 1, 'username': 1, 'phone_number': 1, 'role': 1}).sort('email', ASCENDING)
+    return [{'id': str(u['_id']), 'email': u.get('email') or u.get('username'), 'username': u.get('username'), 'phone_number': u.get('phone_number', '')} for u in cursor]
 
 def get_file_shares_for_file(file_id):
     """Retrieve all share entries for a specific file."""
     db = get_db()
     cursor = db.file_shares.find({'file_id': str(file_id)}).sort('shared_at', DESCENDING)
     return [to_dict(s) for s in cursor]
+
+def get_sent_shares(owner_id):
+    """Retrieve full share history for files shared by owner_id (newest first)."""
+    db = get_db()
+    rows = [to_dict(s) for s in db.file_shares.find({'owner_id': str(owner_id)}).sort('shared_at', DESCENDING)]
+    if not rows:
+        return []
+
+    rec_oids = list({ObjectId(r['recipient_id']) for r in rows if r.get('recipient_id') and ObjectId.is_valid(r['recipient_id'])})
+    file_oids = list({ObjectId(r['file_id']) for r in rows if r.get('file_id') and ObjectId.is_valid(r['file_id'])})
+
+    phone_map = {}
+    if rec_oids:
+        for u in db.users.find({'_id': {'$in': rec_oids}}, {'phone_number': 1}):
+            phone_map[str(u['_id'])] = u.get('phone_number', '')
+
+    file_map = {}
+    if file_oids:
+        for f in db.files.find({'_id': {'$in': file_oids}}, {'file_size': 1, 'category': 1, 'file_ext': 1, 'filename': 1}):
+            file_map[str(f['_id'])] = f
+
+    for r in rows:
+        r['recipient_phone'] = phone_map.get(str(r.get('recipient_id')), '')
+        fdoc = file_map.get(str(r.get('file_id')))
+        r['file_exists'] = bool(fdoc)
+        r['file_size'] = int(fdoc.get('file_size') or 0) if fdoc else 0
+        r['category'] = fdoc.get('category', 'other') if fdoc else 'other'
+        r['file_ext'] = fdoc.get('file_ext', '') if fdoc else ''
+        if fdoc and fdoc.get('filename'):
+            r['filename'] = fdoc['filename']
+    return rows
+
+def get_all_user_files_flat(user_id):
+    """Retrieve all files owned by user_id across all folders (for the Share Files picker)."""
+    db = get_db()
+    cursor = db.files.find(
+        {'user_id': str(user_id)},
+        {'filename': 1, 'file_size': 1, 'category': 1, 'file_ext': 1, 'is_common_disk': 1, 'folder_id': 1}
+    ).sort('created_at', DESCENDING)
+    return [to_dict(f) for f in cursor]
+
+def get_or_create_shared_folder(user_id, folder_name='Shared Files'):
+    """Return the user's dedicated top-level 'Shared Files' folder ID inside their personal vault."""
+    db = get_db()
+    existing = db.folders.find_one({
+        'user_id': str(user_id),
+        'name': folder_name,
+        '$or': [{'parent_id': None}, {'parent_id': {'$exists': False}}],
+    })
+    if existing:
+        return str(existing['_id'])
+    doc = {
+        'user_id': str(user_id),
+        'name': folder_name,
+        'parent_id': None,
+        'color': 'purple',
+        'is_shared_disk': True,
+        'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+    }
+    res = db.folders.insert_one(doc)
+    return str(res.inserted_id)
+
+def get_pending_incoming_shares(recipient_id):
+    """Retrieve pending incoming shared files awaiting accept/decline popup for recipient_id."""
+    db = get_db()
+    rows = [to_dict(s) for s in db.file_shares.find({
+        'recipient_id': str(recipient_id),
+        'status': 'pending',
+    }).sort('shared_at', DESCENDING)]
+    if not rows:
+        return []
+
+    file_oids = list({ObjectId(r['file_id']) for r in rows if r.get('file_id') and ObjectId.is_valid(r['file_id'])})
+    owner_oids = list({ObjectId(r['owner_id']) for r in rows if r.get('owner_id') and ObjectId.is_valid(r['owner_id'])})
+
+    file_map = {}
+    if file_oids:
+        for f in db.files.find({'_id': {'$in': file_oids}}, {'filename': 1, 'file_size': 1, 'category': 1, 'file_ext': 1, 'mime_type': 1}):
+            file_map[str(f['_id'])] = f
+
+    owner_map = {}
+    if owner_oids:
+        for u in db.users.find({'_id': {'$in': owner_oids}}, {'email': 1, 'username': 1, 'phone_number': 1}):
+            owner_map[str(u['_id'])] = u
+
+    result = []
+    for r in rows:
+        fdoc = file_map.get(str(r.get('file_id')))
+        if not fdoc:
+            # Skip deleted source files
+            continue
+        odoc = owner_map.get(str(r.get('owner_id'))) or {}
+        result.append({
+            'share_id': r['id'],
+            'file_id': r['file_id'],
+            'filename': fdoc.get('filename') or r.get('filename', 'Unknown'),
+            'file_size': int(fdoc.get('file_size') or 0),
+            'category': fdoc.get('category', 'other'),
+            'file_ext': (fdoc.get('file_ext') or '').upper() or 'FILE',
+            'mime_type': fdoc.get('mime_type', 'application/octet-stream'),
+            'owner_email': odoc.get('email') or r.get('owner_email') or 'Unknown',
+            'owner_phone': odoc.get('phone_number') or r.get('owner_phone') or '',
+            'note': r.get('note', ''),
+            'shared_at': r.get('shared_at', ''),
+        })
+    return result
+
+def accept_incoming_share(share_id, recipient_id):
+    """Accept an incoming share and save a copy into recipient's personal vault 'Shared Files' folder."""
+    db = get_db()
+    try:
+        soid = ObjectId(share_id)
+    except Exception:
+        return False, "Invalid share ID.", None, None
+
+    share = db.file_shares.find_one({'_id': soid, 'recipient_id': str(recipient_id)})
+    if not share:
+        return False, "Shared file request not found.", None, None
+    if share.get('status') == 'accepted':
+        return False, "You already received this file.", share.get('received_file_id'), None
+
+    file_doc = get_file_by_id(share['file_id'])
+    if not file_doc:
+        return False, "The sender deleted this file before it could be received.", None, None
+
+    # Check recipient storage quota
+    rec_user = get_user_by_id(recipient_id)
+    rec_quota = (rec_user.get('storage_quota') if rec_user else None) or 1073741824
+    stats = get_user_storage_stats(recipient_id, user_quota=rec_quota)
+    fsize = int(file_doc.get('file_size') or 0)
+    if stats['used_bytes'] + fsize > rec_quota:
+        return False, "Not enough free storage in your personal vault to receive this file.", None, None
+
+    # Ensure dedicated 'Shared Files' folder exists inside recipient's personal vault
+    shared_folder_id = get_or_create_shared_folder(recipient_id, 'Shared Files')
+    new_file_id, new_filename = copy_file_record(
+        file_id=share['file_id'],
+        user_id=str(recipient_id),
+        dest_folder_id=shared_folder_id,
+        dest_is_common=False,
+    )
+    if not new_file_id:
+        return False, new_filename or "Could not save file into your vault.", None, None
+
+    db.file_shares.update_one(
+        {'_id': soid},
+        {'$set': {
+            'status': 'accepted',
+            'received_file_id': str(new_file_id),
+            'received_folder_id': str(shared_folder_id),
+            'responded_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        }}
+    )
+    return True, f"Saved '{new_filename}' into My Vault (P:) › Shared Files!", str(new_file_id), str(shared_folder_id)
+
+def decline_incoming_share(share_id, recipient_id):
+    """Decline an incoming share request and remove it from recipient's shared access."""
+    db = get_db()
+    try:
+        soid = ObjectId(share_id)
+    except Exception:
+        return False, "Invalid share ID."
+
+    share = db.file_shares.find_one({'_id': soid, 'recipient_id': str(recipient_id)})
+    if not share:
+        return False, "Shared file request not found."
+
+    db.file_shares.update_one(
+        {'_id': soid},
+        {'$set': {
+            'status': 'declined',
+            'responded_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        }}
+    )
+    # Also remove from file's shared_with array so it no longer appears in Common Disk for recipient
+    if share.get('file_id') and ObjectId.is_valid(share['file_id']):
+        db.files.update_one(
+            {'_id': ObjectId(share['file_id'])},
+            {'$pull': {
+                'shared_with': str(recipient_id),
+                'shared_with_emails': share.get('recipient_email', ''),
+            }}
+        )
+    return True, f"Declined '{share.get('filename', 'file')}'."
 
 # --- Folder Operations ---
 
@@ -1210,26 +1417,30 @@ def get_dashboard_bundle(user_id, user_doc, current_view='personal', category='a
     """Fetch all /dashboard data in parallel over the Atlas connection pool."""
     quota = user_doc.get('storage_quota', 1073741824) if user_doc else 1073741824
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         f_stats = pool.submit(get_user_storage_stats, user_id, quota)
         f_folders = pool.submit(get_user_folders, user_id)
-        f_common = pool.submit(get_common_disk_stats)
+        f_common = pool.submit(get_common_disk_stats, user_id)
         f_shareable = pool.submit(get_shareable_users, user_id)
-        f_shared_all = pool.submit(get_shared_with_me_files, user_id)
+        f_sent_shares = pool.submit(get_sent_shares, user_id)
 
         if current_view == 'common':
-            f_files = pool.submit(get_common_disk_files, category, search, sort_by)
-        elif current_view == 'shared':
-            f_files = pool.submit(get_shared_with_me_files, user_id, category, search, sort_by)
+            f_files = pool.submit(get_common_disk_files, category, search, sort_by, user_id)
+            f_my_all = None
+        elif current_view == 'share':
+            f_files = pool.submit(lambda: [])
+            f_my_all = pool.submit(get_all_user_files_flat, user_id)
         else:
             f_files = pool.submit(get_user_files, user_id, category, search, sort_by, folder_id)
+            f_my_all = None
 
         stats = f_stats.result()
         folders = f_folders.result()
         common_stats = f_common.result()
         shareable_users = f_shareable.result()
-        shared_all = f_shared_all.result()
+        sent_shares = f_sent_shares.result()
         files = f_files.result()
+        my_all_files = f_my_all.result() if f_my_all else []
 
     current_folder = None
     subfolders = []
@@ -1247,7 +1458,10 @@ def get_dashboard_bundle(user_id, user_doc, current_view='personal', category='a
         'current_folder': current_folder,
         'files': files,
         'common_stats': common_stats,
-        'shared_count': len(shared_all),
+        'shared_count': len(sent_shares),
+        'sent_shares': sent_shares,
+        'sent_shares_count': len(sent_shares),
+        'my_all_files': my_all_files,
         'shareable_users': shareable_users,
     }
 

@@ -359,8 +359,11 @@ def dashboard():
     sort_by = request.args.get('sort', 'newest')
     folder_id = request.args.get('folder_id')
     raw_view = request.args.get('view', '')
-    if raw_view in ('common', 'shared', 'vault', 'home', 'thispc'):
+    if raw_view in ('common', 'vault', 'home', 'thispc', 'share'):
         current_view = raw_view
+    elif raw_view == 'shared':
+        # Shared with Me merged into Common Disk (S:)
+        current_view = 'common'
     elif raw_view == 'personal':
         current_view = 'vault'
     elif folder_id or search or (category and category != 'all'):
@@ -395,6 +398,9 @@ def dashboard():
         current_view=current_view,
         common_stats=bundle['common_stats'],
         shared_count=bundle['shared_count'],
+        sent_shares=bundle['sent_shares'],
+        sent_shares_count=bundle['sent_shares_count'],
+        my_all_files=bundle['my_all_files'],
         shareable_users=bundle['shareable_users'],
         stats=stats,
         quota_percent=quota_percent,
@@ -747,16 +753,130 @@ def create_text_file():
 
 # ----------------- File Sharing & Common Disk Routes -----------------
 
+@app.route('/files/upload-and-share', methods=['POST'])
+@login_required
+def upload_and_share_route():
+    """Upload one or more files from the user's laptop straight into GridFS and share with selected user(s)."""
+    user_id = session['user_id']
+    sender_email = session.get('username') or 'Vault Member'
+    note = request.form.get('note', '').strip()
+
+    # Clean & deduplicate recipients
+    raw_list = request.form.getlist('recipients[]')
+    seen = set()
+    recipients = []
+    for item in raw_list:
+        val = (item or '').strip()
+        if val and val.lower() not in seen:
+            seen.add(val.lower())
+            recipients.append(val)
+
+    if not recipients:
+        flash("Please enter at least one username (email) or phone number to share with.", "warning")
+        return redirect(url_for('dashboard', view='share'))
+
+    files_to_upload = [f for f in request.files.getlist('local_files') if f and f.filename]
+    if not files_to_upload:
+        flash("Please browse and select at least one file from your laptop to share.", "warning")
+        return redirect(url_for('dashboard', view='share'))
+
+    user = database.get_user_by_id(user_id)
+    stats = database.get_user_storage_stats(user_id, user_quota=user.get('storage_quota') if user else None)
+    current_used = stats['used_bytes']
+    quota = stats['storage_quota']
+
+    uploaded_count = 0
+    shared_pairs = 0
+    shared_users = set()
+    errors = []
+
+    for file_obj in files_to_upload:
+        raw_filename = file_obj.filename
+        safe_name = secure_filename(raw_filename) or f"file_{uuid.uuid4().hex[:8]}"
+        category, ext = detect_file_category(raw_filename)
+        mime_type, _ = mimetypes.guess_type(raw_filename)
+        mime_type = mime_type or 'application/octet-stream'
+        stored_filename = f"{uuid.uuid4().hex[:12]}_{safe_name}"
+
+        try:
+            file_bytes = file_obj.read()
+            file_size = len(file_bytes)
+            if current_used + file_size > quota:
+                errors.append(f"Storage quota exceeded for '{raw_filename}'.")
+                continue
+
+            file_id = database.add_file(
+                user_id=user_id,
+                filename=raw_filename,
+                stored_filename=stored_filename,
+                file_path=None,  # 100% MongoDB GridFS
+                file_size=file_size,
+                file_ext=ext,
+                mime_type=mime_type,
+                category=category,
+                file_bytes=file_bytes,
+                folder_id=None,
+                is_common_disk=False,
+            )
+            current_used += file_size
+            uploaded_count += 1
+            file_size_str = format_bytes(file_size)
+
+            for ident in recipients:
+                ok, msg, recipient = database.share_file_with_user(file_id, user_id, ident, note=note)
+                if ok and recipient:
+                    rec_email = recipient.get('email') or ident
+                    shared_pairs += 1
+                    shared_users.add(rec_email)
+                    database.log_action(user_id, 'FILE_UPLOAD_SHARE', f"Uploaded & shared '{raw_filename}' with {rec_email}", request.remote_addr, username=sender_email)
+                    try:
+                        import threading
+                        threading.Thread(
+                            target=otp_service.send_file_shared_email,
+                            args=(rec_email, sender_email, raw_filename, file_size_str, note),
+                            daemon=True,
+                        ).start()
+                    except Exception:
+                        pass
+                else:
+                    if msg not in errors:
+                        errors.append(msg)
+        except Exception as e:
+            errors.append(f"Failed to upload '{raw_filename}': {e}")
+
+    if uploaded_count and shared_pairs:
+        flash(f"Uploaded {uploaded_count} file(s) from your laptop and shared with {len(shared_users)} user(s): {', '.join(sorted(shared_users))}", "success")
+    elif uploaded_count:
+        flash(f"Uploaded {uploaded_count} file(s) to My Vault, but no recipients were added.", "warning")
+    if errors:
+        flash("Notice: " + " | ".join(errors), "warning")
+
+    return redirect(url_for('dashboard', view='share'))
+
+
 @app.route('/files/share/<file_id>', methods=['POST'])
 @login_required
 def share_file_route(file_id):
-    """Share a file with another user by their Gmail ID."""
+    """Share a file with one or more users by username (email) or phone number."""
     user_id = session['user_id']
-    recipient_email = request.form.get('recipient_email', '').strip()
+    raw_list = request.form.getlist('recipients[]')
+    if not raw_list:
+        single = request.form.get('recipient_email', '').strip()
+        if single:
+            raw_list = [single]
     note = request.form.get('note', '').strip()
 
-    if not recipient_email:
-        flash("Please enter a valid Gmail ID / email address to share with.", "warning")
+    # Clean & deduplicate recipients preserving order
+    seen = set()
+    recipients = []
+    for item in raw_list:
+        val = (item or '').strip()
+        if val and val.lower() not in seen:
+            seen.add(val.lower())
+            recipients.append(val)
+
+    if not recipients:
+        flash("Please enter at least one username/email or phone number to share with.", "warning")
         return redirect(request.referrer or url_for('dashboard'))
 
     file_record = database.get_file_by_id(file_id)
@@ -764,15 +884,34 @@ def share_file_route(file_id):
         flash("File not found in vault.", "danger")
         return redirect(request.referrer or url_for('dashboard'))
 
-    success, message, recipient = database.share_file_with_user(file_id, user_id, recipient_email, note=note)
-    if success:
-        flash(message, "success")
-        sender_email = session.get('username') or 'Vault Member'
-        file_size_str = format_bytes(file_record.get('file_size', 0))
-        otp_service.send_file_shared_email(recipient['email'], sender_email, file_record['filename'], file_size_str, note=note)
-        database.log_action(user_id, 'FILE_SHARE', f"Shared '{file_record['filename']}' with {recipient['email']}", request.remote_addr, username=sender_email)
-    else:
-        flash(message, "warning")
+    sender_email = session.get('username') or 'Vault Member'
+    file_size_str = format_bytes(file_record.get('file_size', 0))
+    shared_ok = []
+    errors = []
+
+    for ident in recipients:
+        success, message, recipient = database.share_file_with_user(file_id, user_id, ident, note=note)
+        if success and recipient:
+            rec_email = recipient.get('email') or ident
+            shared_ok.append(rec_email)
+            database.log_action(user_id, 'FILE_SHARE', f"Shared '{file_record['filename']}' with {rec_email}", request.remote_addr, username=sender_email)
+            # Send email alert asynchronously so sharing stays instant
+            try:
+                import threading
+                threading.Thread(
+                    target=otp_service.send_file_shared_email,
+                    args=(rec_email, sender_email, file_record['filename'], file_size_str, note),
+                    daemon=True,
+                ).start()
+            except Exception:
+                pass
+        else:
+            errors.append(message)
+
+    if shared_ok:
+        flash(f"Shared '{file_record['filename']}' with {len(shared_ok)} user(s): {', '.join(shared_ok)}", "success")
+    if errors:
+        flash("Some recipients could not be added: " + " | ".join(errors), "warning")
 
     return redirect(request.referrer or url_for('dashboard'))
 
@@ -1354,6 +1493,47 @@ def api_bulk_delete():
     if deleted == 0:
         return jsonify({'success': False, 'message': '; '.join(errors) or 'Could not delete selected files.'}), 403
     return jsonify({'success': True, 'count': deleted, 'message': f"Deleted {deleted} item(s)."})
+
+
+@app.route('/api/shares/incoming', methods=['GET'])
+@login_required
+def api_incoming_shares():
+    """Return pending incoming shared files awaiting accept/decline popup for the logged-in user."""
+    user_id = session['user_id']
+    items = database.get_pending_incoming_shares(user_id)
+    for it in items:
+        it['size_formatted'] = format_bytes(it.get('file_size') or 0)
+    return jsonify({'success': True, 'shares': items})
+
+
+@app.route('/api/shares/<share_id>/accept', methods=['POST'])
+@login_required
+def api_accept_incoming_share(share_id):
+    """Receive an incoming shared file into the user's personal vault 'Shared Files' folder."""
+    user_id = session['user_id']
+    ok, msg, new_file_id, folder_id = database.accept_incoming_share(share_id, user_id)
+    if ok:
+        database.log_action(user_id, 'SHARE_RECEIVED', msg, request.remote_addr, username=session.get('username'))
+        return jsonify({
+            'success': True,
+            'message': msg,
+            'file_id': new_file_id,
+            'folder_id': folder_id,
+            'folder_url': url_for('dashboard', folder_id=folder_id) if folder_id else url_for('dashboard', view='vault'),
+        })
+    return jsonify({'success': False, 'message': msg}), 400
+
+
+@app.route('/api/shares/<share_id>/decline', methods=['POST'])
+@login_required
+def api_decline_incoming_share(share_id):
+    """Decline an incoming shared file."""
+    user_id = session['user_id']
+    ok, msg = database.decline_incoming_share(share_id, user_id)
+    if ok:
+        database.log_action(user_id, 'SHARE_DECLINED', msg, request.remote_addr, username=session.get('username'))
+        return jsonify({'success': True, 'message': msg})
+    return jsonify({'success': False, 'message': msg}), 400
 
 
 @app.route('/api/files/<file_id>/properties', methods=['GET'])
